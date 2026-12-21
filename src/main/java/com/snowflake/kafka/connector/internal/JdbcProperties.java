@@ -75,12 +75,20 @@ public class JdbcProperties {
     };
     for (String key : properties.stringPropertyNames()) {
       for (String ocspKey : ocspKeys) {
-        if (ocspKey.equalsIgnoreCase(key)) {
+        // disableOCSPChecks/insecureMode=false must not drop the default: JDBC 4.4 then turns OCSP off, 3.x stayed fail-open
+        if (ocspKey.equalsIgnoreCase(key)
+            && (ocspKey.equals(SFSessionProperty.OCSP_FAIL_OPEN.getPropertyKey())
+                || isJdbcTrue(properties.getProperty(key)))) {
           return;
         }
       }
     }
     properties.put(SFSessionProperty.OCSP_FAIL_OPEN.getPropertyKey(), "true");
+  }
+
+  /** The driver's own boolean parsing (SFLoginInput.getBooleanValue): only "true" and "on" are true. */
+  private static boolean isJdbcTrue(String value) {
+    return "true".equalsIgnoreCase(value) || "on".equalsIgnoreCase(value);
   }
 
   private static void detectOverrides(Properties proxyAndConnection, Properties jdbcPropertiesMap) {

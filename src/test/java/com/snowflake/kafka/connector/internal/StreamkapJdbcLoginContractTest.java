@@ -29,7 +29,6 @@ import javax.crypto.spec.PBEParameterSpec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -193,9 +192,6 @@ public class StreamkapJdbcLoginContractTest {
   }
 
   @Test
-  @Disabled(
-      "STR-5206 regression: JdbcProperties skips ocspFailOpen=true for any OCSP key, and JDBC 4.4 turns OCSP off"
-          + " when ocspFailOpen is unset, so disableOCSPChecks=false logs in with DISABLE_OCSP_CHECKS; enable with the fix")
   void jdbcMapDisableOcspChecksFalse_keepsFailOpenOcsp() {
     // JDBC 3.28.0: disableOCSPChecks=false keeps the default fail-open OCSP checks
     Map<String, String> config = streamingConfig();
@@ -205,9 +201,6 @@ public class StreamkapJdbcLoginContractTest {
   }
 
   @Test
-  @Disabled(
-      "STR-5206 regression: insecureMode=false also suppresses ocspFailOpen=true, so JDBC 4.4 logs in with"
-          + " DISABLE_OCSP_CHECKS; enable with the fix")
   void jdbcMapInsecureModeFalse_keepsFailOpenOcsp() {
     // JDBC 3.28.0: insecureMode=false keeps the default fail-open OCSP checks
     Map<String, String> config = streamingConfig();
