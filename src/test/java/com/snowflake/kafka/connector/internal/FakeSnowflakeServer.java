@@ -83,6 +83,8 @@ final class FakeSnowflakeServer implements AutoCloseable {
   private final List<Recorded> requests = new CopyOnWriteArrayList<>();
   // SQL text prefix -> raw JSON response; unmatched CREATEs get a DDL result, other queries an empty SELECT
   private final Map<String, String> queryResponses = new ConcurrentHashMap<>();
+  // HTTP status for login requests; anything but 200 is answered with a non-empty error body
+  private volatile int loginStatus = 200;
 
   private FakeSnowflakeServer() throws IOException {
     server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -123,6 +125,15 @@ final class FakeSnowflakeServer implements AutoCloseable {
     return requestsTo(QUERY_PATH).stream()
         .map(r -> r.json().path("sqlText").asText())
         .collect(Collectors.toList());
+  }
+
+  /** Answers every login with this HTTP status and a non-empty body (an empty body would let HttpClient release the connection by itself). */
+  void failLoginsWith(int httpStatus) {
+    loginStatus = httpStatus;
+  }
+
+  void acceptLogins() {
+    loginStatus = 200;
   }
 
   void respondToQuery(String sqlPrefix, String responseJson) {
@@ -204,6 +215,16 @@ final class FakeSnowflakeServer implements AutoCloseable {
 
       String response;
       String path = recorded.path();
+      int status = loginStatus;
+      if (LOGIN_PATH.equals(path) && status != 200) {
+        byte[] error = "<html><body>Service Unavailable</body></html>".getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "text/html");
+        exchange.sendResponseHeaders(status, error.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+          out.write(error);
+        }
+        return;
+      }
       if (LOGIN_PATH.equals(path)) {
         response = LOGIN_SUCCESS;
       } else if (QUERY_PATH.equals(path)) {
