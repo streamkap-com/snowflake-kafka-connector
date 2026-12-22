@@ -31,6 +31,12 @@ public class StreamkapQueryTemplate {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(StreamkapQueryTemplate.class);
     private static final String DYNAMIC_TABLE_NAME_FIELD = "dynamicTableName";
+    // Snowflake "SQL compilation error: ... does not exist or not authorized"
+    static final int SF_OBJECT_DOES_NOT_EXIST_ERROR_CODE = 2003;
+    // Snowflake "Object does not exist, or operation cannot be performed"
+    static final int SF_OBJECT_DOES_NOT_EXIST_OR_CANNOT_OPERATE_ERROR_CODE = 2043;
+
+    public enum DynamicTableState { EXISTS, MISSING, UNKNOWN }
     private final ConcurrentMap<String, TopicConfig> allTopicConfigs = new ConcurrentHashMap<>();
     private Mustache createSqlTemplate = null;
     private Mustache tableNameTemplate = null;
@@ -148,23 +154,38 @@ public class StreamkapQueryTemplate {
         return (topicConfig != null && topicConfig.getCreateTemplate() != null ? true : createSqlTemplate !=null);
     }
 
-    public boolean checkIfDynamicTableExists(String dtTableName, SnowflakeConnectionService conn) {
-        boolean tableExists = false;
+    /**
+     * Only a "does not exist" error (2003, 2043) means MISSING. Any other
+     * failure (HTTP 5xx, timeout, broken connection) is UNKNOWN and must never run the create
+     * script, which typically starts with CREATE OR REPLACE and would drop a healthy table.
+     */
+    public DynamicTableState checkIfDynamicTableExists(String dtTableName, SnowflakeConnectionService conn) {
+        DynamicTableState state;
         try {
             Connection con = conn.getConnection();
             try (Statement stmt = con.createStatement()) {
                 String statement = "DESC DYNAMIC TABLE "+ dtTableName;
                 stmt.executeQuery(statement);
-                tableExists = true;
+                state = DynamicTableState.EXISTS;
+            } catch (SQLException e) {
+                if (e.getErrorCode() == SF_OBJECT_DOES_NOT_EXIST_ERROR_CODE
+                        || e.getErrorCode() == SF_OBJECT_DOES_NOT_EXIST_OR_CANNOT_OPERATE_ERROR_CODE) {
+                    LOGGER.warn("Dynamic table for table {}, doesn't exist.", dtTableName, e);
+                    state = DynamicTableState.MISSING;
+                } else {
+                    LOGGER.warn("Could not check if dynamic table {} exists, will retry on the next schema check.", dtTableName, e);
+                    state = DynamicTableState.UNKNOWN;
+                }
             } catch (Exception e) {
-                LOGGER.warn("Dynamic table for table {}, doesn't exist.", dtTableName, e);
+                LOGGER.warn("Could not check if dynamic table {} exists, will retry on the next schema check.", dtTableName, e);
+                state = DynamicTableState.UNKNOWN;
             }
         } catch (Exception e) {
             LOGGER.error("Error getting connection", e);
             throw e;
         }
 
-        return tableExists;
+        return state;
     }
 
     private long getDurationFromStartMs(long startTime) {
@@ -191,14 +212,17 @@ public class StreamkapQueryTemplate {
 
                         Map<String, Object> dataForTable = getCreateSqlDataForTable(tableName, entry.getValue());
                         String dtTableName = (String) dataForTable.get(DYNAMIC_TABLE_NAME_FIELD);
-                        if (!checkIfDynamicTableExists(dtTableName, conn)) {
+                        DynamicTableState dtState = checkIfDynamicTableExists(dtTableName, conn);
+                        if (dtState == DynamicTableState.MISSING) {
                             if (applyCreateScriptIfAvailable(tableName, entry.getValue(), conn, dataForTable)) {
                                 recordByTopic.remove(topicName);
                                 processedTopics.putIfAbsent(topicName, true);
                             }
-                        } else {
+                        } else if (dtState == DynamicTableState.EXISTS) {
+                            recordByTopic.remove(topicName);
                             processedTopics.putIfAbsent(topicName, true);
                         }
+                        // UNKNOWN: keep the topic pending, re-check on the next interval
                     } catch (Exception e) {
                         //ignore topic due to error
                         LOGGER.info("Error inside PUT function in Streamkap template process");
