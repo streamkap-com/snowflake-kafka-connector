@@ -3,6 +3,9 @@ package com.snowflake.kafka.connector;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_COUNT_RECORDS;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
@@ -21,9 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.sink.SinkRecord;
@@ -32,7 +32,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Mockito;
@@ -73,10 +73,10 @@ public class SnowflakeSinkTaskForStreamingIT {
     // return TestUtils.nBooleanProduct(2);
   }
 
-  @ParameterizedTest(name = "useOAuth: {0}, useSingleBuffer: {1}")
-  @MethodSource("oAuthAndSingleBufferParameters")
-  public void testSinkTask(boolean useOAuth, boolean useSingleBuffer) throws Exception {
-    Map<String, String> config = getConfig(useOAuth, useSingleBuffer);
+  @ParameterizedTest(name = "useOAuth: {0}")
+  @ValueSource(booleans = {true, false})
+  public void testSinkTask(boolean useOAuth) throws Exception {
+    Map<String, String> config = getConfig(useOAuth);
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
     config.put(BUFFER_COUNT_RECORDS, "1"); // override
 
@@ -113,11 +113,10 @@ public class SnowflakeSinkTaskForStreamingIT {
     sinkTask.stop();
   }
 
-  @ParameterizedTest(name = "useOAuth: {0}, useSingleBuffer: {1}")
-  @MethodSource("oAuthAndSingleBufferParameters")
-  public void testSinkTaskWithMultipleOpenClose(boolean useOAuth, boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfig(useOAuth, useSingleBuffer);
+  @ParameterizedTest(name = "useOAuth: {0}")
+  @ValueSource(booleans = {true, false})
+  public void testSinkTaskWithMultipleOpenClose(boolean useOAuth) throws Exception {
+    Map<String, String> config = getConfig(useOAuth);
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
     config.put(BUFFER_COUNT_RECORDS, "1"); // override
 
@@ -209,10 +208,10 @@ public class SnowflakeSinkTaskForStreamingIT {
     assert partitionsInTable.size() == 2;
   }
 
-  @ParameterizedTest(name = "useOAuth: {0}, useSingleBuffer: {1}")
-  @MethodSource("oAuthAndSingleBufferParameters")
-  public void testTopicToTableRegex(boolean useOAuth, boolean useSingleBuffer) {
-    Map<String, String> config = getConfig(useOAuth, useSingleBuffer);
+  @ParameterizedTest(name = "useOAuth: {0}")
+  @ValueSource(booleans = {true, false})
+  public void testTopicToTableRegex(boolean useOAuth) {
+    Map<String, String> config = getConfig(useOAuth);
 
     testTopicToTableRegexMain(config);
   }
@@ -340,11 +339,11 @@ public class SnowflakeSinkTaskForStreamingIT {
     }
   }
 
-  private Map<String, String> getConfig(boolean useOAuth, boolean useSingleBuffer) {
+  private Map<String, String> getConfig(boolean useOAuth) {
     if (!useOAuth) {
-      return TestUtils.getConfForStreaming(useSingleBuffer);
+      return TestUtils.getConfForStreaming();
     } else {
-      return TestUtils.getConfForStreamingWithOAuth(useSingleBuffer);
+      return TestUtils.getConfForStreamingWithOAuth();
     }
   }
 }

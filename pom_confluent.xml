@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   ~ /*
-  ~  * Copyright (c) 2019 - 2020 Snowflake Computing Inc. All rights reserved.
+  ~  * Copyright (c) 2019 - 2024 Snowflake Computing Inc. All rights reserved.
   ~  */
   -->
 
@@ -12,7 +12,7 @@
 
     <groupId>com.snowflake</groupId>
     <artifactId>snowflake-kafka-connector</artifactId>
-    <version>2.4.0</version>
+    <version>3.5.6</version>
     <packaging>jar</packaging>
     <name>Snowflake Kafka Connector</name>
     <description>Snowflake Kafka Connect Sink Connector</description>
@@ -39,6 +39,9 @@
         <connection>
             scm:git:https://github.com/snowflakedb/snowflake-kafka-connector.git
         </connection>
+        <developerConnection>
+            scm:git:https://github.com/snowflakedb/snowflake-kafka-connector.git
+        </developerConnection>
         <url>https://github.com/snowflakedb/snowflake-kafka-connector</url>
     </scm>
 
@@ -60,12 +63,23 @@
         -->
         <license.processing.targetDir>${project.build.directory}/../licenses</license.processing.targetDir>
 
-        <kafka.version>3.7.0</kafka.version>
-        <awaitility.version>4.0.0</awaitility.version>
+        <kafka.version>3.9.2</kafka.version>
+        <awaitility.version>4.2.2</awaitility.version>
         <assertj-core.version>3.26.3</assertj-core.version>
-        <confluent.version>7.7.0</confluent.version>
+        <confluent.version>7.9.2</confluent.version>
         <!--Compatible protobuf version https://github.com/confluentinc/common/blob/v7.7.0/pom.xml#L91 -->
-        <protobuf.version>3.24.4</protobuf.version>
+        <protobuf.version>3.25.5</protobuf.version>
+        <guava.version>33.7.2-jre</guava.version>
+        <iceberg.version>1.6.1</iceberg.version>
+        <jackson.version>2.18.12</jackson.version>
+        <commons-compress.version>1.27.1</commons-compress.version>
+        <maven-surefire-plugin.version>3.5.2</maven-surefire-plugin.version>
+        <snowflake-jdbc.version>3.28.0</snowflake-jdbc.version>
+        <snowflake-ingest-sdk.version>4.4.6</snowflake-ingest-sdk.version>
+        <slf4j-api.version>2.0.17</slf4j-api.version>
+        <commons-lang3.version>3.18.0</commons-lang3.version>
+        <httpclient5.version>5.6.5</httpclient5.version>
+        <httpcore5.version>5.4.4</httpcore5.version>
     </properties>
 
 
@@ -90,58 +104,45 @@
         </repository>
     </repositories>
 
-    <distributionManagement>
-        <snapshotRepository>
-            <id>ossrh</id>
-            <url>https://oss.sonatype.org/content/repositories/snapshots</url>
-        </snapshotRepository>
-    </distributionManagement>
     <build>
         <plugins>
-            <!--
-            Copy all project dependencies to target/dependency-jars directory. License processing Python script will check
-            only this directory for the license files of SDK dependencies.
-            -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-dependency-plugin</artifactId>
-                <version>3.6.0</version>
-                <executions>
-                    <execution>
-                        <id>copy-dependencies</id>
-                        <goals>
-                            <goal>copy-dependencies</goal>
-                        </goals>
-                        <phase>generate-resources</phase>
-                        <configuration>
-                            <outputDirectory>${license.processing.dependencyJarsDir}</outputDirectory>
-                            <overWriteReleases>false</overWriteReleases>
-                            <overWriteSnapshots>false</overWriteSnapshots>
-                            <overWriteIfNewer>true</overWriteIfNewer>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-            <!--
-            Compile the list of SDK dependencies in 'compile' and 'runtime' scopes.
-            This list is an entry point for the license processing python script.
-            -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-dependency-plugin</artifactId>
-                <version>3.6.0</version>
-                <configuration>
-                    <includeScope>runtime</includeScope>
-                    <outputFile>${license.processing.dependencyListFile}</outputFile>
-                </configuration>
-                <executions>
-                    <execution>
-                        <goals>
-                            <goal>list</goal>
-                        </goals>
-                        <phase>generate-resources</phase>
-                    </execution>
-                </executions>
+            <!--                                                                                                                  
+              Copy all project dependencies to target/dependency-jars directory, and compile the list of SDK                        
+              dependencies in 'compile' and 'runtime' scopes. License processing Python script will check only                      
+              the dependency-jars directory for the license files of SDK dependencies, using the dependency list                    
+              as its entry point. Both executions belong to maven-dependency-plugin, so they must live under one                    
+              <plugin> declaration: Maven rejects duplicate top-level plugin declarations for the same groupId:artifactId.          
+              -->                                                                                                                   
+            <plugin>                                                                                                              
+                <groupId>org.apache.maven.plugins</groupId>                                                                       
+                <artifactId>maven-dependency-plugin</artifactId>                                                                  
+                <version>3.6.0</version>                                                                                          
+                <executions>                                                                                                      
+                    <execution>                                                                                                   
+                        <id>copy-dependencies</id>                                                                                
+                        <goals>                                                                                                   
+                            <goal>copy-dependencies</goal>                                                                        
+                        </goals>                                                                                                  
+                        <phase>generate-resources</phase>                                                                         
+                        <configuration>                                                                                           
+                            <outputDirectory>${license.processing.dependencyJarsDir}</outputDirectory>                            
+                            <overWriteReleases>false</overWriteReleases>                                                          
+                            <overWriteSnapshots>false</overWriteSnapshots>                                                        
+                            <overWriteIfNewer>true</overWriteIfNewer>                                                             
+                        </configuration>                                                                                          
+                    </execution>                                                                                                  
+                    <execution>                                                                                                   
+                        <id>list-dependencies</id>                                                                                
+                        <goals>                                                                                                   
+                            <goal>list</goal>                                                                                     
+                        </goals>                                                                                                  
+                        <phase>generate-resources</phase>                                                                         
+                        <configuration>                                                                                           
+                            <includeScope>runtime</includeScope>                                                                  
+                            <outputFile>${license.processing.dependencyListFile}</outputFile>                                     
+                        </configuration>                                                                                          
+                    </execution>                                                                                                  
+                </executions>                                                                                                     
             </plugin>
             <!--
             Plugin executes license processing Python script, which copies third party license files into the "license"
@@ -305,47 +306,22 @@
                 </executions>
             </plugin>
             <plugin>
-                <groupId>org.sonatype.plugins</groupId>
-                <artifactId>nexus-staging-maven-plugin</artifactId>
-                <version>1.7.0</version>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <version>0.8.0</version>
                 <extensions>true</extensions>
                 <configuration>
-                    <serverId>ossrh</serverId>
-                    <nexusUrl>https://oss.sonatype.org/</nexusUrl>
-                    <autoReleaseAfterClose>true</autoReleaseAfterClose>
+                    <autoPublish>true</autoPublish>
                 </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>2.22.0</version>
+                <version>${maven-surefire-plugin.version}</version>
                 <configuration>
                     <argLine>--add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
                     <skipTests>${skipUnitTests}</skipTests>
                 </configuration>
-            </plugin>
-
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-failsafe-plugin</artifactId>
-                <version>2.22.2</version>
-                <configuration>
-                    <includes>
-                        <include>**/*IT.java</include>
-                    </includes>
-                    <excludes>
-                        <exclude>none</exclude>
-                    </excludes>
-                    <skipTests>${skipIntegrationTests}</skipTests>
-                </configuration>
-                <executions>
-                    <execution>
-                        <goals>
-                            <goal>integration-test</goal>
-                            <goal>verify</goal>
-                        </goals>
-                    </execution>
-                </executions>
             </plugin>
 
             <plugin>
@@ -414,7 +390,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-javadoc-plugin</artifactId>
-                <version>3.4.1</version>
+                <version>3.11.2</version>
                 <executions>
                     <execution>
                         <id>attach-javadocs</id>
@@ -448,7 +424,7 @@
             <!-- This dependency won't be present in the kafka connect runtime, hence we are packaging this in an uber jar -->
             <groupId>org.bouncycastle</groupId>
             <artifactId>bcpkix-fips</artifactId>
-            <version>1.0.3</version>
+            <version>2.1.8</version>
         </dependency>
 
 		<dependency>
@@ -462,7 +438,7 @@
         <dependency>
             <groupId>org.apache.kafka</groupId>
             <artifactId>connect-api</artifactId>
-            <version>3.7.0</version>
+            <version>${kafka.version}</version>
             <scope>provided</scope>
             <exclusions>
                 <exclusion>
@@ -482,6 +458,10 @@
                     <artifactId>lz4-java</artifactId>
                 </exclusion>
                 <exclusion>
+                    <groupId>at.yawk.lz4</groupId>
+                    <artifactId>lz4-java</artifactId>
+                </exclusion>
+                <exclusion>
                     <groupId>org.xerial.snappy</groupId>
                     <artifactId>snappy-java</artifactId>
                 </exclusion>
@@ -492,7 +472,7 @@
         <dependency>
             <groupId>net.snowflake</groupId>
             <artifactId>snowflake-jdbc</artifactId>
-            <version>3.18.0</version>
+            <version>${snowflake-jdbc.version}</version>
         </dependency>
 
         <dependency>
@@ -506,15 +486,23 @@
             <version>${protobuf.version}</version>
         </dependency>
 
+        <!-- Must stay above snowflake-ingest-sdk: the SDK jar bundles unrelocated Guava classes, and the
+             jar-with-dependencies assembly keeps the first copy of each class it sees. -->
+        <dependency>
+            <groupId>com.google.guava</groupId>
+            <artifactId>guava</artifactId>
+            <version>${guava.version}</version>
+        </dependency>
+
         <!-- Ingest SDK for copy staged file into snowflake table -->
         <dependency>
             <groupId>net.snowflake</groupId>
             <artifactId>snowflake-ingest-sdk</artifactId>
-            <version>2.2.0</version>
+            <version>${snowflake-ingest-sdk.version}</version>
             <exclusions>
                 <exclusion>
                     <groupId>net.snowflake</groupId>
-                    <artifactId>snowflake-jdbc</artifactId>
+                    <artifactId>snowflake-jdbc-thin</artifactId>
                 </exclusion>
             </exclusions>
         </dependency>
@@ -529,6 +517,14 @@
                     <artifactId>lz4-java</artifactId>
                 </exclusion>
                 <exclusion>
+                    <groupId>at.yawk.lz4</groupId>
+                    <artifactId>lz4-java</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.xerial.snappy</groupId>
+                    <artifactId>snappy-java</artifactId>
+                </exclusion>
+                <exclusion>
                     <groupId>org.slf4j</groupId>
                     <artifactId>slf4j-api</artifactId>
                 </exclusion>
@@ -538,7 +534,7 @@
         <dependency>
             <groupId>org.apache.avro</groupId>
             <artifactId>avro</artifactId>
-            <version>1.11.3</version>
+            <version>1.11.4</version>
             <exclusions>
                 <exclusion>
                     <groupId>com.fasterxml.jackson.core</groupId>
@@ -563,20 +559,33 @@
         <dependency>
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-compress</artifactId>
-            <version>1.26.0</version>
+            <version>${commons-compress.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.commons</groupId>
+                    <artifactId>commons-lang3</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- Direct dependency for commons-lang3 with latest version to fix CVE-2025-48924 -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>${commons-lang3.version}</version>
         </dependency>
 
         <!-- https://mvnrepository.com/artifact/com.fasterxml.jackson.core/jackson-core -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-core</artifactId>
-            <version>2.17.2</version>
+            <version>${jackson.version}</version>
         </dependency>
         <!-- https://mvnrepository.com/artifact/com.fasterxml.jackson.core/jackson-databind -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.17.2</version>
+            <version>${jackson.version}</version>
         </dependency>
 
         <!-- <https://mvnrepository.com/artifact/io.confluent/kafka-schema-registry-client?repo=confluent-packages -->
@@ -620,12 +629,7 @@
             <groupId>io.confluent</groupId>
             <artifactId>kafka-connect-avro-converter</artifactId>
             <version>${confluent.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>io.confluent</groupId>
-            <artifactId>kafka-schema-rules</artifactId>
-            <version>${confluent.version}</version>
+            <scope>provided</scope>
         </dependency>
 
         <dependency>
@@ -645,12 +649,6 @@
             <groupId>io.dropwizard.metrics</groupId>
             <artifactId>metrics-jmx</artifactId>
             <version>4.2.3</version>
-        </dependency>
-
-        <dependency>
-            <groupId>com.google.guava</groupId>
-            <artifactId>guava</artifactId>
-            <version>32.0.1-jre</version>
         </dependency>
 
         <!-- https://github.com/failsafe-lib/failsafe-->
@@ -702,12 +700,12 @@
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
-            <version>1.7.25</version>
+            <version>${slf4j-api.version}</version>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-log4j12</artifactId>
-            <version>1.7.25</version>
+            <version>${slf4j-api.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -746,7 +744,7 @@
         <dependency>
             <groupId>com.streamkap.kafka.connect.transforms</groupId>
             <artifactId>multi-converter</artifactId>
-            <version>0.0.9</version>
+            <version>0.0.10</version>
             <scope>test</scope>
         </dependency>        <dependency>
             <groupId>org.apache.kafka</groupId>
@@ -789,6 +787,10 @@
                     <artifactId>lz4-java</artifactId>
                 </exclusion>
                 <exclusion>
+                    <groupId>at.yawk.lz4</groupId>
+                    <artifactId>lz4-java</artifactId>
+                </exclusion>
+                <exclusion>
                     <groupId>org.xerial.snappy</groupId>
                     <artifactId>snappy-java</artifactId>
                 </exclusion>
@@ -811,14 +813,126 @@
             <version>${assertj-core.version}</version>
             <scope>test</scope>
         </dependency>
+
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-api</artifactId>
+            <version>${iceberg.version}</version>
+            <exclusions>
+                <!-- aircompressor is only used by iceberg's PuffinFormat, which is not exercised by the connector.
+                     Excluded to remove unfixed CVE GHSA-vx9q-rhv9-3jvg from the shaded artifact. -->
+                <exclusion>
+                    <groupId>io.airlift</groupId>
+                    <artifactId>aircompressor</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-core</artifactId>
+            <version>${iceberg.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>io.airlift</groupId>
+                    <artifactId>aircompressor</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
     </dependencies>
+
+    <profiles>
+        <profile>
+            <id>aws</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>2.22.2</version>
+                        <configuration>
+                            <includes>
+                                <include>**/*IT.java</include>
+                            </includes>
+                            <excludes>
+                                <exclude>none</exclude>
+                            </excludes>
+                            <skipTests>${skipIntegrationTests}</skipTests>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>non-aws</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>2.22.2</version>
+                        <configuration>
+                            <includes>
+                                <include>**/*IT.java</include>
+                            </includes>
+                            <excludes>
+                                <exclude>**/*Iceberg*IT.java</exclude>
+                            </excludes>
+                            <skipTests>${skipIntegrationTests}</skipTests>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 
     <dependencyManagement>
         <dependencies>
+            <!-- httpclient5 comes in transitively through iceberg-core. Pinned to remove CVE-2026-54399 and
+                 CVE-2026-54428 (httpcore5) from the shaded artifact. -->
+            <dependency>
+                <groupId>org.apache.httpcomponents.client5</groupId>
+                <artifactId>httpclient5</artifactId>
+                <version>${httpclient5.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.httpcomponents.core5</groupId>
+                <artifactId>httpcore5</artifactId>
+                <version>${httpcore5.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.httpcomponents.core5</groupId>
+                <artifactId>httpcore5-h2</artifactId>
+                <version>${httpcore5.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>org.junit</groupId>
                 <artifactId>junit-bom</artifactId>
-                <version>5.10.2</version>
+                <version>5.13.4</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>

@@ -1,10 +1,12 @@
 package com.snowflake.kafka.connector.internal;
 
 import com.snowflake.kafka.connector.internal.streaming.ChannelMigrateOffsetTokenResponseDTO;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.ColumnInfos;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
 import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public interface SnowflakeConnectionService {
   /**
@@ -124,6 +126,22 @@ public interface SnowflakeConnectionService {
    * @param columnInfosMap the mapping from the columnNames to their columnInfos
    */
   void appendColumnsToTable(String tableName, Map<String, ColumnInfos> columnInfosMap);
+
+  /**
+   * Alter iceberg table to modify columns datatype
+   *
+   * @param tableName the name of the table
+   * @param columnInfosMap the mapping from the columnNames to their columnInfos
+   */
+  void alterColumnsDataTypeIcebergTable(String tableName, Map<String, ColumnInfos> columnInfosMap);
+
+  /**
+   * Alter iceberg table to add columns according to a map from columnNames to their types
+   *
+   * @param tableName the name of the table
+   * @param columnInfosMap the mapping from the columnNames to their columnInfos
+   */
+  void appendColumnsToIcebergTable(String tableName, Map<String, ColumnInfos> columnInfosMap);
 
   /**
    * Alter table to drop non-nullability of a list of columns
@@ -255,16 +273,22 @@ public interface SnowflakeConnectionService {
    */
   void putToTableStage(String tableName, String fileName, byte[] content);
 
-  /** @return telemetry client */
+  /**
+   * @return telemetry client
+   */
   SnowflakeTelemetryService getTelemetryClient();
 
   /** Close Connection */
   void close();
 
-  /** @return true is connection is closed */
+  /**
+   * @return true is connection is closed
+   */
   boolean isClosed();
 
-  /** @return name of Kafka Connector instance */
+  /**
+   * @return name of Kafka Connector instance
+   */
   String getConnectorName();
 
   /**
@@ -276,7 +300,9 @@ public interface SnowflakeConnectionService {
    */
   SnowflakeIngestionService buildIngestService(String stageName, String pipeName);
 
-  /** @return the raw jdbc connection */
+  /**
+   * @return the raw jdbc connection
+   */
   Connection getConnection();
 
   /**
@@ -322,4 +348,36 @@ public interface SnowflakeConnectionService {
    */
   ChannelMigrateOffsetTokenResponseDTO migrateStreamingChannelOffsetToken(
       String tableName, String sourceChannelName, String destinationChannelName);
+
+  /**
+   * Alter the RECORD_METADATA column to be of the required structured OBJECT type for iceberg
+   * tables.
+   *
+   * @param tableName iceberg table name
+   */
+  void initializeMetadataColumnTypeForIceberg(String tableName);
+
+  /**
+   * Add the RECORD_METADATA column to the iceberg table if it does not exist.
+   *
+   * @param tableName iceberg table name
+   */
+  void addMetadataColumnForIcebergIfNotExists(String tableName);
+
+  /**
+   * Calls describe table statement and returns all columns and corresponding types.
+   *
+   * @param tableName - table name
+   * @return Optional.empty() if table does not exist. List of all table columns and their types
+   *     otherwise.
+   */
+  Optional<List<DescribeTableRow>> describeTable(String tableName);
+
+  /**
+   * Checks if the underlying JDBC connection is valid.
+   *
+   * @param timeoutSeconds the timeout in seconds to wait for the validation operation to complete
+   * @return true if the connection is valid, false otherwise
+   */
+  boolean isValid(int timeoutSeconds);
 }

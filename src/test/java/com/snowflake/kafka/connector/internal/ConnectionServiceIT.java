@@ -9,14 +9,15 @@ import static com.snowflake.kafka.connector.internal.streaming.ChannelMigrationR
 import com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.dlq.InMemoryKafkaRecordErrorReporter;
-import com.snowflake.kafka.connector.internal.streaming.BufferedTopicPartitionChannel;
 import com.snowflake.kafka.connector.internal.streaming.ChannelMigrateOffsetTokenResponseDTO;
 import com.snowflake.kafka.connector.internal.streaming.ChannelMigrationResponseCode;
+import com.snowflake.kafka.connector.internal.streaming.DirectTopicPartitionChannel;
 import com.snowflake.kafka.connector.internal.streaming.InMemorySinkTaskContext;
 import com.snowflake.kafka.connector.internal.streaming.IngestionMethodConfig;
 import com.snowflake.kafka.connector.internal.streaming.SnowflakeSinkServiceV2;
-import com.snowflake.kafka.connector.internal.streaming.StreamingBufferThreshold;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.InsertErrorMapper;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.snowflake.SnowflakeSchemaEvolutionService;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryServiceV2;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryServiceV1;
 import java.sql.ResultSet;
@@ -27,17 +28,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
-import net.snowflake.client.jdbc.internal.apache.http.Header;
-import net.snowflake.client.jdbc.internal.apache.http.HttpHeaders;
-import net.snowflake.client.jdbc.internal.apache.http.client.methods.HttpPost;
+import net.snowflake.ingest.internal.org.apache.http.Header;
+import net.snowflake.ingest.internal.org.apache.http.HttpHeaders;
+import net.snowflake.ingest.internal.org.apache.http.client.methods.HttpPost;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 public class ConnectionServiceIT {
   private final SnowflakeConnectionService conn = TestUtils.getConnectionService();
@@ -47,6 +45,7 @@ public class ConnectionServiceIT {
   private final String pipeName = TestUtils.randomPipeName();
   private final String tableName1 = TestUtils.randomTableName();
   private final String stageName1 = TestUtils.randomStageName();
+  private final String topicName = TestUtils.randomTopicName();
 
   @Test
   public void testEncryptedKey() {
@@ -57,7 +56,6 @@ public class ConnectionServiceIT {
   }
 
   @Test
-  @Disabled("OAuth tests are temporary disabled")
   public void testOAuthAZ() {
     Map<String, String> confWithOAuth = TestUtils.getConfWithOAuth();
     assert confWithOAuth.containsKey(Utils.SF_OAUTH_CLIENT_ID);
@@ -247,7 +245,8 @@ public class ConnectionServiceIT {
     // stage exists
     assert conn.stageExist(stageName);
     // put a file to stage
-    String fileName = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 123, 456);
+    String fileName =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, "topic", 1, 123, 456);
     conn.put(stageName, fileName, "test");
     // list stage with prefix
     List<String> files = conn.listStage(stageName, TEST_CONNECTOR_NAME);
@@ -336,17 +335,23 @@ public class ConnectionServiceIT {
     // stage exists
     assert conn.stageExist(stageName);
     // put two files to stage
-    String fileName1 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 1, 3);
+    String fileName1 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 1, 3);
     conn.put(stageName, fileName1, "test");
-    String fileName2 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 4, 6);
+    String fileName2 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 4, 6);
     conn.put(stageName, fileName2, "test");
-    String fileName3 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 14, 16);
+    String fileName3 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 14, 16);
     conn.put(stageName, fileName3, "test");
-    String fileName4 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 24, 26);
+    String fileName4 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 24, 26);
     conn.put(stageName, fileName4, "test");
-    String fileName5 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 34, 36);
+    String fileName5 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 34, 36);
     conn.put(stageName, fileName5, "test");
-    String fileName6 = FileNameUtils.fileName(TEST_CONNECTOR_NAME, tableName, 1, 44, 46);
+    String fileName6 =
+        FileNameTestUtils.fileName(TEST_CONNECTOR_NAME, tableName, topicName, 1, 44, 46);
     conn.put(stageName, fileName6, "test");
     // list stage with prefix
     List<String> files = conn.listStage(stageName, TEST_CONNECTOR_NAME);
@@ -429,14 +434,15 @@ public class ConnectionServiceIT {
     assert service.isClosed();
   }
 
-  @ParameterizedTest(name = "useSingleBuffer: {0}")
-  @ValueSource(booleans = {false, true})
-  public void testStreamingChannelOffsetMigration(boolean useSingleBuffer) {
-    Map<String, String> testConfig = TestUtils.getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testStreamingChannelOffsetMigration() {
+    Map<String, String> testConfig = TestUtils.getConfForStreaming();
     SnowflakeConnectionService conn =
         SnowflakeConnectionServiceFactory.builder().setProperties(testConfig).build();
     conn.createTable(tableName);
-    final String channelNameFormatV1 = SnowflakeSinkServiceV2.partitionChannelKey(tableName, 0);
+    final String channelNameFormatV1 =
+        SnowflakeSinkServiceV2.partitionChannelKey(
+            null /* connectorName - V1 format does not use */, tableName, 0);
 
     final String sourceChannelName =
         TopicPartitionChannel.generateChannelNameFormatV2(channelNameFormatV1, TEST_CONNECTOR_NAME);
@@ -457,7 +463,7 @@ public class ConnectionServiceIT {
       channelMigrateOffsetTokenResponseDTO =
           conn.migrateStreamingChannelOffsetToken(
               tableName + "_Table_DOESNT_EXIST", sourceChannelName, destinationChannelName);
-    } catch (SnowflakeKafkaConnectorException ex) {
+    } catch (SnowflakeConnectionServiceV1.OffsetTokenMigrationRetryableException ex) {
       assert ex.getMessage()
           .contains(
               ChannelMigrationResponseCode.ERR_TABLE_DOES_NOT_EXIST_NOT_AUTHORIZED.getMessage());
@@ -465,7 +471,7 @@ public class ConnectionServiceIT {
 
     try {
       // ### TEST 3 - Source Channel (v2 channel doesnt exist)
-      Map<String, String> config = TestUtils.getConfForStreaming(useSingleBuffer);
+      Map<String, String> config = TestUtils.getConfForStreaming();
       SnowflakeSinkConnectorConfig.setDefaultValues(config);
       TopicPartition topicPartition = new TopicPartition(tableName, 0);
 
@@ -476,7 +482,6 @@ public class ConnectionServiceIT {
       SnowflakeSinkService service =
           SnowflakeSinkServiceFactory.builder(
                   conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-              .setRecordNumber(1)
               .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
               .setSinkTaskContext(inMemorySinkTaskContext)
               .addTask(tableName, topicPartition)
@@ -513,17 +518,18 @@ public class ConnectionServiceIT {
       // Ctor of TopicPartitionChannel tries to open the channel.
       SnowflakeSinkServiceV2 snowflakeSinkServiceV2 = (SnowflakeSinkServiceV2) service;
       TopicPartitionChannel newChannelFormatV2 =
-          new BufferedTopicPartitionChannel(
+          new DirectTopicPartitionChannel(
               snowflakeSinkServiceV2.getStreamingIngestClient(),
               topicPartition,
               sourceChannelName,
               tableName,
-              new StreamingBufferThreshold(10, 10_000, 1),
               config,
               new InMemoryKafkaRecordErrorReporter(),
               new InMemorySinkTaskContext(Collections.singleton(topicPartition)),
               conn,
-              conn.getTelemetryClient());
+              conn.getTelemetryClient(),
+              new SnowflakeSchemaEvolutionService(conn),
+              new InsertErrorMapper());
 
       List<SinkRecord> recordsInChannelFormatV2 =
           TestUtils.createJsonStringSinkRecords(0, noOfRecords * 2, tableName, 0);

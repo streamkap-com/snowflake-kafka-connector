@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableMap;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.builder.SinkRecordBuilder;
@@ -16,9 +19,6 @@ import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Optional;
 import javax.annotation.Nullable;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.connect.data.SchemaAndValue;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.Test;
@@ -48,7 +48,10 @@ class SnowpipeStreamingMetaColumnTest extends AbstractMetaColumnTest {
     Instant fixedNow = Instant.now();
     Clock fixedClock = Clock.fixed(fixedNow, ZoneOffset.UTC);
 
-    RecordService service = new RecordService(fixedClock);
+    ObjectMapper mapper = new ObjectMapper();
+    RecordService service =
+        new RecordService(
+            fixedClock, new SnowflakeTableStreamingRecordMapper(mapper, false), mapper);
 
     // when
     Map<String, Object> recordData = service.getProcessedRecordForStreamingIngest(record);
@@ -69,7 +72,7 @@ class SnowpipeStreamingMetaColumnTest extends AbstractMetaColumnTest {
             .withValue(input.value())
             .build();
 
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
 
     Map<String, String> config =
         ImmutableMap.of(SNOWFLAKE_STREAMING_METADATA_CONNECTOR_PUSH_TIME, "false");

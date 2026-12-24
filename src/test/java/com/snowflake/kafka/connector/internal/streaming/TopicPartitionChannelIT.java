@@ -12,6 +12,8 @@ import com.snowflake.kafka.connector.internal.SnowflakeSinkService;
 import com.snowflake.kafka.connector.internal.SnowflakeSinkServiceFactory;
 import com.snowflake.kafka.connector.internal.TestUtils;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.InsertErrorMapper;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.snowflake.SnowflakeSchemaEvolutionService;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryServiceV2;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,22 +23,27 @@ import java.util.Map;
 import net.snowflake.ingest.streaming.OpenChannelRequest;
 import net.snowflake.ingest.streaming.SnowflakeStreamingIngestClient;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.connect.data.Schema;
-import org.apache.kafka.connect.data.SchemaAndValue;
-import org.apache.kafka.connect.json.JsonConverter;
 import org.apache.kafka.connect.sink.SinkRecord;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIf;
+import org.junit.jupiter.params.Parameter;
+import org.junit.jupiter.params.ParameterizedClass;
+import org.junit.jupiter.params.provider.EnumSource;
 
+@ParameterizedClass
+@EnumSource(ChannelNameFormatVersion.class)
 public class TopicPartitionChannelIT {
 
-  private SnowflakeConnectionService conn = TestUtils.getConnectionServiceForStreaming();
+  private static final SnowflakeConnectionService conn =
+      TestUtils.getConnectionServiceForStreaming();
+  @Parameter private ChannelNameFormatVersion channelNameFormatVersion;
   private String testTableName;
 
-  private static int PARTITION = 0, PARTITION_2 = 1;
+  private static final int PARTITION = 0, PARTITION_2 = 1;
   private String topic;
   private TopicPartition topicPartition, topicPartition2;
   private String testChannelName, testChannelName2;
@@ -49,9 +56,11 @@ public class TopicPartitionChannelIT {
 
     topicPartition2 = new TopicPartition(topic, PARTITION_2);
 
-    testChannelName = SnowflakeSinkServiceV2.partitionChannelKey(topic, PARTITION);
-
-    testChannelName2 = SnowflakeSinkServiceV2.partitionChannelKey(topic, PARTITION_2);
+    String connectorName =
+        channelNameFormatVersion == ChannelNameFormatVersion.V2 ? conn.getConnectorName() : null;
+    testChannelName = SnowflakeSinkServiceV2.partitionChannelKey(connectorName, topic, PARTITION);
+    testChannelName2 =
+        SnowflakeSinkServiceV2.partitionChannelKey(connectorName, topic, PARTITION_2);
   }
 
   @AfterEach
@@ -59,12 +68,16 @@ public class TopicPartitionChannelIT {
     TestUtils.dropTable(testTableName);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testAutoChannelReopenOn_OffsetTokenSFException(boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @AfterAll
+  public static void afterAll() {
+    conn.close();
+  }
+
+  @Test
+  public void testAutoChannelReopenOn_OffsetTokenSFException() throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
         new InMemorySinkTaskContext(Collections.singleton(topicPartition));
@@ -72,7 +85,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -93,17 +105,18 @@ public class TopicPartitionChannelIT {
 
     // Ctor of TopicPartitionChannel tries to open the channel.
     TopicPartitionChannel channel =
-        new BufferedTopicPartitionChannel(
+        new DirectTopicPartitionChannel(
             snowflakeSinkServiceV2.getStreamingIngestClient(),
             topicPartition,
             testChannelName,
             testTableName,
-            new StreamingBufferThreshold(10, 10_000, 1),
             config,
             new InMemoryKafkaRecordErrorReporter(),
             new InMemorySinkTaskContext(Collections.singleton(topicPartition)),
             conn,
-            conn.getTelemetryClient());
+            conn.getTelemetryClient(),
+            new SnowflakeSchemaEvolutionService(conn),
+            new InsertErrorMapper());
 
     // since channel is updated, try to insert data again or may be call getOffsetToken
     // We will reopen the channel in since the older channel in service is stale because we
@@ -119,11 +132,11 @@ public class TopicPartitionChannelIT {
   }
 
   /* This will automatically open the channel. */
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testInsertRowsOnChannelClosed(boolean useSingleBuffer) throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testInsertRowsOnChannelClosed() throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
         new InMemorySinkTaskContext(Collections.singleton(topicPartition));
@@ -131,7 +144,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -184,12 +196,11 @@ public class TopicPartitionChannelIT {
    * <p>Insert New offsets -> The insert operation should automatically create a new channel and
    * insert data.
    */
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testAutoChannelReopen_InsertRowsSFException(boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testAutoChannelReopen_InsertRowsSFException() throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
         new InMemorySinkTaskContext(Collections.singleton(topicPartition));
@@ -197,7 +208,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -273,12 +283,11 @@ public class TopicPartitionChannelIT {
    *
    * <p>Eventually 40 records should be present in snowflake table
    */
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testAutoChannelReopen_MultiplePartitionsInsertRowsSFException(boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testAutoChannelReopen_MultiplePartitionsInsertRowsSFException() throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
     config.put(SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG, "true");
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
@@ -287,8 +296,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(5)
-            .setFlushTime(5)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -394,12 +401,11 @@ public class TopicPartitionChannelIT {
     service.closeAll();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testAutoChannelReopen_SinglePartitionsInsertRowsSFException(boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testAutoChannelReopen_SinglePartitionsInsertRowsSFException() throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
     config.put(SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG, "true");
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
@@ -408,8 +414,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(10)
-            .setFlushTime(5)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -471,11 +475,10 @@ public class TopicPartitionChannelIT {
     service.closeAll();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testPartialBatchChannelInvalidationIngestion_schematization(boolean useSingleBuffer)
-      throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  public void testPartialBatchChannelInvalidationIngestion_schematization() throws Exception {
+    Map<String, String> config = getConfForStreaming();
+    channelNameFormatVersion.setInConfig(config);
     config.put(
         SnowflakeSinkConnectorConfig.BUFFER_COUNT_RECORDS, "500"); // we want to flush on record
     config.put(SnowflakeSinkConnectorConfig.BUFFER_FLUSH_TIME_SEC, "500000");
@@ -489,7 +492,6 @@ public class TopicPartitionChannelIT {
         new InMemorySinkTaskContext(Collections.singleton(topicPartition));
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -499,24 +501,8 @@ public class TopicPartitionChannelIT {
     final long secondBatchCount = 500;
 
     // create 18 blank records that do not kick off schematization
-    JsonConverter converter = new JsonConverter();
-    HashMap<String, String> converterConfig = new HashMap<>();
-    converterConfig.put("schemas.enable", "false");
-    converter.configure(converterConfig, false);
-    SchemaAndValue schemaInputValue = converter.toConnectData("test", null);
-
-    List<SinkRecord> firstBatch = new ArrayList<>();
-    for (int i = 0; i < firstBatchCount; i++) {
-      firstBatch.add(
-          new SinkRecord(
-              topic,
-              PARTITION,
-              Schema.STRING_SCHEMA,
-              "test",
-              schemaInputValue.schema(),
-              schemaInputValue.value(),
-              i));
-    }
+    List<SinkRecord> firstBatch =
+        TestUtils.createBlankJsonSinkRecords(0, firstBatchCount, topic, PARTITION);
 
     service.insert(firstBatch);
 
@@ -547,11 +533,22 @@ public class TopicPartitionChannelIT {
     service.closeAll();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testChannelMigrateOffsetTokenSystemFunction_NonNullOffsetTokenForSourceChannel(
-      boolean useSingleBuffer) throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  /**
+   * Running migration tests is only valid for V1 channel names. Migration setting is mutually
+   * exclusive with usage of V2 channel names and tested in {@link
+   * com.snowflake.kafka.connector.ConnectorConfigValidatorTest}.
+   *
+   * @return true if the migration tests should be disabled
+   */
+  boolean isUsingChannelNameFormatV2() {
+    return channelNameFormatVersion == ChannelNameFormatVersion.V2;
+  }
+
+  @Test
+  @DisabledIf("isUsingChannelNameFormatV2")
+  public void testChannelMigrateOffsetTokenSystemFunction_NonNullOffsetTokenForSourceChannel()
+      throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
@@ -560,7 +557,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -580,17 +576,18 @@ public class TopicPartitionChannelIT {
     // create a channel with new format and ingest few rows
     // Ctor of TopicPartitionChannel tries to open the channel (new format) for same partition
     TopicPartitionChannel topicPartitionChannelForFormatV2 =
-        new BufferedTopicPartitionChannel(
+        new DirectTopicPartitionChannel(
             ((SnowflakeSinkServiceV2) service).getStreamingIngestClient(),
             topicPartition,
             channelNameFormatV2,
             testTableName,
-            new StreamingBufferThreshold(10, 10_000, 1),
             config,
             new InMemoryKafkaRecordErrorReporter(),
             new InMemorySinkTaskContext(Collections.singleton(topicPartition)),
             conn,
-            conn.getTelemetryClient());
+            conn.getTelemetryClient(),
+            new SnowflakeSchemaEvolutionService(conn),
+            new InsertErrorMapper());
 
     // insert few records via new channel
     final int noOfRecords = 5;
@@ -630,11 +627,11 @@ public class TopicPartitionChannelIT {
     service.closeAll();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testChannelMigrateOffsetTokenSystemFunction_NullOffsetTokenInFormatV2(
-      boolean useSingleBuffer) throws Exception {
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+  @Test
+  @DisabledIf("isUsingChannelNameFormatV2")
+  public void testChannelMigrateOffsetTokenSystemFunction_NullOffsetTokenInFormatV2()
+      throws Exception {
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
 
     InMemorySinkTaskContext inMemorySinkTaskContext =
@@ -643,7 +640,6 @@ public class TopicPartitionChannelIT {
     // This will automatically create a channel for topicPartition.
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(inMemorySinkTaskContext)
             .addTask(testTableName, topicPartition)
@@ -674,17 +670,18 @@ public class TopicPartitionChannelIT {
     // create a channel with new format and dont ingest anything
     // Ctor of TopicPartitionChannel tries to open the channel (new format) for same partition
     TopicPartitionChannel topicPartitionChannelForFormatV2 =
-        new BufferedTopicPartitionChannel(
+        new DirectTopicPartitionChannel(
             ((SnowflakeSinkServiceV2) service).getStreamingIngestClient(),
             topicPartition,
             channelNameFormatV2,
             testTableName,
-            new StreamingBufferThreshold(10, 10_000, 1),
             config,
             new InMemoryKafkaRecordErrorReporter(),
             new InMemorySinkTaskContext(Collections.singleton(topicPartition)),
             conn,
-            conn.getTelemetryClient());
+            conn.getTelemetryClient(),
+            new SnowflakeSchemaEvolutionService(conn),
+            new InsertErrorMapper());
 
     // close the partition and open the partition to mimic migration
     service.close(Collections.singletonList(topicPartition));
@@ -725,23 +722,21 @@ public class TopicPartitionChannelIT {
     service.closeAll();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testInsertRowsWithGaps_schematization(boolean useSingleBuffer) throws Exception {
-    testInsertRowsWithGaps(true, useSingleBuffer);
+  @Test
+  public void testInsertRowsWithGaps_schematization() throws Exception {
+    testInsertRowsWithGaps(true);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testInsertRowsWithGaps_nonSchematization(boolean useSingleBuffer) throws Exception {
-    testInsertRowsWithGaps(false, useSingleBuffer);
+  @Test
+  public void testInsertRowsWithGaps_nonSchematization() throws Exception {
+    testInsertRowsWithGaps(false);
   }
 
-  private void testInsertRowsWithGaps(boolean withSchematization, boolean useSingleBuffer)
-      throws Exception {
+  private void testInsertRowsWithGaps(boolean withSchematization) throws Exception {
     // setup
-    Map<String, String> config = getConfForStreaming(useSingleBuffer);
+    Map<String, String> config = getConfForStreaming();
     SnowflakeSinkConnectorConfig.setDefaultValues(config);
+    channelNameFormatVersion.setInConfig(config);
     config.put(
         SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG,
         Boolean.toString(withSchematization));
@@ -749,60 +744,94 @@ public class TopicPartitionChannelIT {
     // create tpChannel
     SnowflakeSinkService service =
         SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
-            .setRecordNumber(1)
             .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
             .setSinkTaskContext(new InMemorySinkTaskContext(Collections.singleton(topicPartition)))
             .addTask(testTableName, topicPartition)
             .build();
 
     // insert blank records that do not evolve schema: 0, 1
-    JsonConverter converter = new JsonConverter();
-    HashMap<String, String> converterConfig = new HashMap<>();
-    converterConfig.put("schemas.enable", "false");
-    converter.configure(converterConfig, false);
-    SchemaAndValue schemaInputValue = converter.toConnectData("test", null);
-    List<SinkRecord> blankRecords = new ArrayList<>();
-    for (int i = 0; i < 2; i++) {
-      blankRecords.add(
-          new SinkRecord(
-              topic,
-              PARTITION,
-              Schema.STRING_SCHEMA,
-              "test",
-              schemaInputValue.schema(),
-              schemaInputValue.value(),
-              i));
-    }
+    List<SinkRecord> blankRecords = TestUtils.createBlankJsonSinkRecords(0, 2, topic, PARTITION);
 
-    service.insert(blankRecords);
-    TestUtils.assertWithRetry(
-        () -> service.getOffset(new TopicPartition(topic, PARTITION)) == 2, 20, 5);
+    // Insert another two records with offset gap that requires evolution: 300, 301
+    List<SinkRecord> gapRecords = TestUtils.createNativeJsonSinkRecords(300, 2, topic, PARTITION);
 
-    // Insert another two records with offset gap that requires evolution: 3, 4
-    List<SinkRecord> gapRecords = TestUtils.createNativeJsonSinkRecords(2, 3, topic, PARTITION);
-    gapRecords.remove(0);
-    service.insert(gapRecords);
-
+    List<SinkRecord> mergedList = new ArrayList<>(blankRecords);
+    mergedList.addAll(gapRecords);
+    // mergedList' offsets  -> [0, 1, 300, 301]
+    service.insert(mergedList);
     // With schematization, we need to resend a new batch should succeed even if there is an offset
     // gap from the previous committed offset
     if (withSchematization) {
-      service.insert(gapRecords);
+      service.insert(mergedList);
     }
 
     TestUtils.assertWithRetry(
-        () -> service.getOffset(new TopicPartition(topic, PARTITION)) == 5, 20, 5);
+        () -> service.getOffset(new TopicPartition(topic, PARTITION)) == 302, 20, 5);
 
     assert TestUtils.tableSize(testTableName) == 4
         : "expected: " + 4 + " actual: " + TestUtils.tableSize(testTableName);
     service.closeAll();
   }
 
-  private Map<String, String> getConfForStreaming(boolean useSingleBuffer) {
-    Map<String, String> config = TestUtils.getConfForStreaming();
-    String enableSingleBufferValue = String.valueOf(useSingleBuffer);
+  /**
+   * Tests client behavior when closed:
+   *
+   * <ul>
+   *   <li>With shared client (optimization enabled): client is recreated and data insertion
+   *       succeeds
+   *   <li>With dedicated client (optimization disabled): client recreation is not supported, insert
+   *       fails
+   * </ul>
+   *
+   * @param optimizationEnabled whether to use shared client (true) or dedicated client (false)
+   */
+  @org.junit.jupiter.params.ParameterizedTest(name = "clientOptimizationEnabled: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  public void testClosedClient_RecreatesOnlyWhenShared(boolean optimizationEnabled)
+      throws Exception {
+    Map<String, String> config = getConfForStreaming();
     config.put(
-        SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER,
-        enableSingleBufferValue);
-    return config;
+        SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG,
+        String.valueOf(optimizationEnabled));
+    SnowflakeSinkConnectorConfig.setDefaultValues(config);
+
+    InMemorySinkTaskContext inMemorySinkTaskContext =
+        new InMemorySinkTaskContext(Collections.singleton(topicPartition));
+
+    SnowflakeSinkService service =
+        SnowflakeSinkServiceFactory.builder(conn, IngestionMethodConfig.SNOWPIPE_STREAMING, config)
+            .setErrorReporter(new InMemoryKafkaRecordErrorReporter())
+            .setSinkTaskContext(inMemorySinkTaskContext)
+            .addTask(testTableName, topicPartition)
+            .build();
+
+    // Insert initial records
+    List<SinkRecord> records = TestUtils.createJsonStringSinkRecords(0, 5, topic, PARTITION);
+    service.insert(records);
+    TestUtils.assertWithRetry(() -> service.getOffset(topicPartition) == 5);
+
+    // Close the client to simulate CLIENT_INVALID error
+    SnowflakeSinkServiceV2 serviceV2 = (SnowflakeSinkServiceV2) service;
+    SnowflakeStreamingIngestClient client = serviceV2.getStreamingIngestClient();
+    client.close();
+
+    // Insert more records
+    List<SinkRecord> moreRecords = TestUtils.createJsonStringSinkRecords(5, 5, topic, PARTITION);
+
+    if (optimizationEnabled) {
+      // When optimization is enabled, client should be recreated and data inserted successfully
+      service.insert(moreRecords);
+      TestUtils.assertWithRetry(() -> service.getOffset(topicPartition) == 10);
+    } else {
+      // When optimization is disabled, client recreation is not supported
+      // The insert should fail because the dedicated client is closed
+      Assertions.assertThrows(Exception.class, () -> service.insert(moreRecords));
+    }
+
+    service.closeAll();
+  }
+
+  private Map<String, String> getConfForStreaming() {
+    return TestUtils.getConfForStreaming();
   }
 }

@@ -2,6 +2,7 @@ package com.snowflake.kafka.connector.internal.streaming;
 
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_CONFIG;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DEFAULT;
+import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_CONFIG;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_TOLERANCE_CONFIG;
 import static com.snowflake.kafka.connector.internal.streaming.StreamingUtils.DURATION_BETWEEN_GET_OFFSET_TOKEN_RETRY;
@@ -9,28 +10,29 @@ import static com.snowflake.kafka.connector.internal.streaming.StreamingUtils.MA
 import static java.time.temporal.ChronoUnit.SECONDS;
 import static org.apache.kafka.common.record.TimestampType.NO_TIMESTAMP_TYPE;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.dlq.KafkaRecordErrorReporter;
-import com.snowflake.kafka.connector.internal.BufferThreshold;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
 import com.snowflake.kafka.connector.internal.metrics.MetricsJmxReporter;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.InsertErrorMapper;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.SchemaEvolutionService;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.SchemaEvolutionTargetItems;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryChannelCreation;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryChannelStatus;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
 import com.snowflake.kafka.connector.records.RecordService;
+import com.snowflake.kafka.connector.records.RecordServiceFactory;
 import com.snowflake.kafka.connector.records.SnowflakeJsonSchema;
 import com.snowflake.kafka.connector.records.SnowflakeRecordContent;
 import com.snowflake.kafka.connector.templating.StreamkapQueryTemplate;
@@ -40,18 +42,17 @@ import dev.failsafe.RetryPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectOutputStream;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.ingest.streaming.InsertValidationResponse;
-import net.snowflake.ingest.streaming.OpenChannelRequest;
-import net.snowflake.ingest.streaming.SnowflakeStreamingIngestChannel;
-import net.snowflake.ingest.streaming.SnowflakeStreamingIngestClient;
+import java.util.stream.Collectors;
+import net.snowflake.ingest.streaming.*;
+import net.snowflake.ingest.utils.ErrorCode;
 import net.snowflake.ingest.utils.SFException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Schema;
@@ -92,13 +93,16 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
   // should be skipped
   private boolean needToSkipCurrentBatch = false;
 
-  private final SnowflakeStreamingIngestClient streamingIngestClient;
+  private SnowflakeStreamingIngestClient streamingIngestClient;
+
+  // Whether client optimization is enabled (shared client vs dedicated client per service)
+  private final boolean enableClientOptimization;
 
   // Topic partition Object from connect consisting of topic and partition
   private final TopicPartition topicPartition;
 
-  /* Channel Name is computed from topic and partition */
-  private final String channelNameFormatV1;
+  /* Channel Name is computed from optional connector name, topic and partition */
+  private final String channelName;
 
   /* table is required for opening the channel */
   private final String tableName;
@@ -111,6 +115,8 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
 
   /* Responsible for returning errors to DLQ if records have failed to be ingested. */
   private final KafkaRecordErrorReporter kafkaRecordErrorReporter;
+
+  private final SchemaEvolutionService schemaEvolutionService;
 
   /**
    * Available from {@link org.apache.kafka.connect.sink.SinkTask} which has access to various
@@ -141,6 +147,10 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
 
   private final SnowflakeTelemetryChannelStatus snowflakeTelemetryChannelStatus;
 
+  private final InsertErrorMapper insertErrorMapper;
+
+  private final ChannelOffsetTokenMigrator channelOffsetTokenMigrator;
+
   /**
    * Used to send telemetry to Snowflake. Currently, TelemetryClient created from a Snowflake
    * Connection Object, i.e. not a session-less Client
@@ -152,40 +162,42 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
   public DirectTopicPartitionChannel(
       SnowflakeStreamingIngestClient streamingIngestClient,
       TopicPartition topicPartition,
-      final String channelNameFormatV1,
+      final String channelName,
       final String tableName,
-      final BufferThreshold streamingBufferThreshold,
       final Map<String, String> sfConnectorConfig,
       KafkaRecordErrorReporter kafkaRecordErrorReporter,
       SinkTaskContext sinkTaskContext,
       SnowflakeConnectionService conn,
-      SnowflakeTelemetryService telemetryService) {
+      SnowflakeTelemetryService telemetryService,
+      SchemaEvolutionService schemaEvolutionService,
+      InsertErrorMapper insertErrorMapper) {
     this(
         streamingIngestClient,
         topicPartition,
-        channelNameFormatV1,
+        channelName,
         tableName,
         false, /* No schema evolution permission */
-        streamingBufferThreshold,
         sfConnectorConfig,
         kafkaRecordErrorReporter,
         sinkTaskContext,
         conn,
-        new RecordService(),
+        RecordServiceFactory.createRecordService(
+            false, Utils.isSchematizationEnabled(sfConnectorConfig)),
         telemetryService,
         false,
-        null);
+        null,
+        schemaEvolutionService,
+        insertErrorMapper);
   }
 
   /**
    * @param streamingIngestClient client created specifically for this task
    * @param topicPartition topic partition corresponding to this Streaming Channel
    *     (TopicPartitionChannel)
-   * @param channelNameFormatV1 channel Name which is deterministic for topic and partition
+   * @param channelName channel Name which is deterministic for topic and partition
    * @param tableName table to ingest in snowflake
    * @param hasSchemaEvolutionPermission if the role has permission to perform schema evolution on
    *     the table
-   * @param streamingBufferThreshold bytes, count of records and flush time thresholds.
    * @param sfConnectorConfig configuration set for snowflake connector
    * @param kafkaRecordErrorReporter kafka errpr reporter for sending records to DLQ
    * @param sinkTaskContext context on Kafka Connect's runtime
@@ -193,14 +205,14 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
    * @param recordService record service for processing incoming offsets from Kafka
    * @param telemetryService Telemetry Service which includes the Telemetry Client, sends Json data
    *     to Snowflake
+   * @param insertErrorMapper Mapper to map insert errors to schema evolution items
    */
   public DirectTopicPartitionChannel(
       SnowflakeStreamingIngestClient streamingIngestClient,
       TopicPartition topicPartition,
-      final String channelNameFormatV1,
+      final String channelName,
       final String tableName,
       boolean hasSchemaEvolutionPermission,
-      final BufferThreshold streamingBufferThreshold,
       final Map<String, String> sfConnectorConfig,
       KafkaRecordErrorReporter kafkaRecordErrorReporter,
       SinkTaskContext sinkTaskContext,
@@ -208,15 +220,22 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       RecordService recordService,
       SnowflakeTelemetryService telemetryService,
       boolean enableCustomJMXMonitoring,
-      MetricsJmxReporter metricsJmxReporter) {
+      MetricsJmxReporter metricsJmxReporter,
+      SchemaEvolutionService schemaEvolutionService,
+      InsertErrorMapper insertErrorMapper) {
     final long startTime = System.currentTimeMillis();
 
     this.streamingIngestClient = Preconditions.checkNotNull(streamingIngestClient);
     Preconditions.checkState(!streamingIngestClient.isClosed());
     this.topicPartition = Preconditions.checkNotNull(topicPartition);
-    this.channelNameFormatV1 = Preconditions.checkNotNull(channelNameFormatV1);
+    this.channelName = Preconditions.checkNotNull(channelName);
     this.tableName = Preconditions.checkNotNull(tableName);
     this.sfConnectorConfig = Preconditions.checkNotNull(sfConnectorConfig);
+    this.enableClientOptimization =
+        Boolean.parseBoolean(
+            sfConnectorConfig.getOrDefault(
+                SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG,
+                Boolean.toString(ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT)));
     this.kafkaRecordErrorReporter = Preconditions.checkNotNull(kafkaRecordErrorReporter);
     this.sinkTaskContext = Preconditions.checkNotNull(sinkTaskContext);
     this.conn = conn;
@@ -231,8 +250,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         !Strings.isNullOrEmpty(StreamingUtils.getDlqTopicName(this.sfConnectorConfig));
 
     /* Schematization related properties */
-    this.enableSchematization =
-        this.recordService.setAndGetEnableSchematizationFromConfig(sfConnectorConfig);
+    this.enableSchematization = Utils.isSchematizationEnabled(this.sfConnectorConfig);
     this.autoSchematization =
             this.recordService.setAndGetAutoSchematizationFromConfig(sfConnectorConfig);
     //this.enableSchemaEvolution = this.enableSchematization && hasSchemaEvolutionPermission;
@@ -240,18 +258,21 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
             this.enableSchematization
                     && this.conn != null
                     && (!autoSchematization || hasSchemaEvolutionPermission);
+    this.schemaEvolutionService = schemaEvolutionService;
+
+    this.channelOffsetTokenMigrator = new ChannelOffsetTokenMigrator(conn, telemetryService);
 
     if (isEnableChannelOffsetMigration(sfConnectorConfig)) {
       /* Channel Name format V2 is computed from connector name, topic and partition */
       final String channelNameFormatV2 =
           TopicPartitionChannel.generateChannelNameFormatV2(
-              this.channelNameFormatV1, this.conn.getConnectorName());
-      conn.migrateStreamingChannelOffsetToken(
-          this.tableName, channelNameFormatV2, this.channelNameFormatV1);
+              this.channelName, this.conn.getConnectorName());
+      channelOffsetTokenMigrator.migrateChannelOffsetWithRetry(
+          this.tableName, channelNameFormatV2, this.channelName);
     }
 
     // Open channel and reset the offset in kafka
-    this.channel = Preconditions.checkNotNull(openChannelForTable());
+    this.channel = Preconditions.checkNotNull(openChannelForTable(this.enableSchemaEvolution));
     final long lastCommittedOffsetToken = fetchOffsetTokenWithRetry();
     this.offsetPersistedInSnowflake.set(lastCommittedOffsetToken);
     this.processedOffset.set(lastCommittedOffsetToken);
@@ -265,7 +286,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         new SnowflakeTelemetryChannelStatus(
             tableName,
             connectorName,
-            channelNameFormatV1,
+            channelName,
             startTime,
             enableCustomJMXMonitoring,
             metricsJmxReporter,
@@ -273,7 +294,9 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
             this.processedOffset,
             this.currentConsumerGroupOffset);
     this.telemetryServiceV2.reportKafkaPartitionStart(
-        new SnowflakeTelemetryChannelCreation(this.tableName, this.channelNameFormatV1, startTime));
+        new SnowflakeTelemetryChannelCreation(this.tableName, this.channelName, startTime));
+
+    this.insertErrorMapper = insertErrorMapper;
 
     if (lastCommittedOffsetToken != NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE) {
       this.sinkTaskContext.offset(this.topicPartition, lastCommittedOffsetToken + 1L);
@@ -281,7 +304,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       LOGGER.info(
           "TopicPartitionChannel:{}, offset token is NULL, will rely on Kafka to send us the"
               + " correct offset instead",
-          this.getChannelNameFormatV1());
+          this.getChannelName());
     }
   }
 
@@ -329,10 +352,10 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     // Simply skip inserting into the buffer if the row should be ignored after channel reset
     if (needToSkipCurrentBatch) {
       LOGGER.info(
-          "Ignore adding offset:{} to buffer for channel:{} because we recently reset offset in"
+          "Ignore inserting offset:{} for channel:{} because we recently reset offset in"
               + " Kafka. currentProcessedOffset:{}",
           kafkaSinkRecord.kafkaOffset(),
-          this.getChannelNameFormatV1(),
+          this.getChannelName(),
           currentProcessedOffset);
       return;
     }
@@ -345,7 +368,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       LOGGER.warn(
           "Channel {} - skipping current record - expected offset {} but received {}. The current"
               + " offset stored in Snowflake: {}",
-          this.getChannelNameFormatV1(),
+          this.getChannelName(),
           currentProcessedOffset,
           kafkaSinkRecord.kafkaOffset(),
           currentOffsetPersistedInSnowflake);
@@ -411,16 +434,6 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         record.headers());
   }
 
-  // --------------- BUFFER FLUSHING LOGIC --------------- //
-
-  @Override
-  @Deprecated
-  public void insertBufferedRecordsIfFlushTimeThresholdReached() {
-    // It is just a leftover after buffered channel, not needed here as a buffer was removed in the
-    // current class.
-    // todo remove this method in the future
-  }
-
   private void transformAndSend(SinkRecord kafkaSinkRecord) {
     try {
       Map<String, Object> transformedRecord = transformDataBeforeSending(kafkaSinkRecord);
@@ -432,7 +445,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         if (response.hasErrors()) {
           LOGGER.warn(
               "insertRow for channel:{} resulted in errors:{},",
-              this.getChannelNameFormatV1(),
+              this.getChannelName(),
               response.hasErrors());
 
           handleInsertRowFailure(response.getInsertErrors(), kafkaSinkRecord);
@@ -444,7 +457,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       LOGGER.warn(
           String.format(
               "[INSERT_BUFFERED_RECORDS] Failure inserting rows for channel:%s",
-              this.getChannelNameFormatV1()),
+              this.getChannelName()),
           ex);
     }
   }
@@ -477,7 +490,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
                     LOGGER.warn(
                         String.format(
                             "Failed Attempt to invoke the insertRows API for channel: %s",
-                            getChannelNameFormatV1()),
+                            getChannelName()),
                         event.getLastException()))
             .onFailure(
                 event ->
@@ -485,7 +498,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
                         String.format(
                             "%s Failed to open Channel or fetching offsetToken for channel:%s",
                             StreamingApiFallbackInvoker.INSERT_ROWS_FALLBACK,
-                            this.getChannelNameFormatV1()),
+                            this.getChannelName()),
                         event.getException()))
             .build();
 
@@ -502,15 +515,42 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
    */
   private void insertRowFallbackSupplier(Throwable ex)
       throws TopicPartitionChannelInsertionException {
+    if (enableClientOptimization && isClientInvalidError(ex)) {
+      LOGGER.warn("Client is invalid, recreating client for channel: {}", getChannelName());
+      this.streamingIngestClient =
+          StreamingClientProvider.getStreamingClientProviderInstance().getClient(sfConnectorConfig);
+    }
     final long offsetRecoveredFromSnowflake =
         streamingApiFallbackSupplier(StreamingApiFallbackInvoker.INSERT_ROWS_FALLBACK);
     throw new TopicPartitionChannelInsertionException(
         String.format(
             "%s Failed to insert rows for channel:%s. Recovered offset from Snowflake is:%s",
             StreamingApiFallbackInvoker.INSERT_ROWS_FALLBACK,
-            this.getChannelNameFormatV1(),
+            this.getChannelName(),
             offsetRecoveredFromSnowflake),
         ex);
+  }
+
+  /**
+   * Checks if the exception indicates a client invalidation error.
+   *
+   * @param e the exception to check
+   * @return true if the exception is a CLOSED_CLIENT error
+   */
+  private boolean isClientInvalidError(Throwable e) {
+    if (!(e instanceof SFException)) {
+      return false;
+    }
+    return ErrorCode.CLOSED_CLIENT.getMessageCode().equals(((SFException) e).getVendorCode());
+  }
+
+  /** Recreates the streaming ingest client if it's invalid when client optimization is enabled. */
+  private void recreateClientIfNeeded() {
+    if (enableClientOptimization && !StreamingClientHandler.isClientValid(streamingIngestClient)) {
+      LOGGER.warn("Client is invalid, recreating client for channel: {}", getChannelName());
+      this.streamingIngestClient =
+          StreamingClientProvider.getStreamingClientProviderInstance().getClient(sfConnectorConfig);
+    }
   }
 
   /**
@@ -525,28 +565,42 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       List<InsertValidationResponse.InsertError> insertErrors, SinkRecord kafkaSinkRecord) {
     if (enableSchemaEvolution) {
       InsertValidationResponse.InsertError insertError = insertErrors.get(0);
-      List<String> extraColNames = insertError.getExtraColNames();
-      List<String> nonNullableColumns = insertError.getMissingNotNullColNames();
-      List<String> nullValueForNotNullColNames = insertError.getNullValueForNotNullColNames();
-      if (extraColNames != null
-          || nonNullableColumns != null
-          || nullValueForNotNullColNames != null) {
-        SchematizationUtils.evolveSchemaIfNeeded(
-            this.conn,
-            this.channel.getTableName(),
-            join(nonNullableColumns, nullValueForNotNullColNames),
-            extraColNames,
-            kafkaSinkRecord,
-            StreamkapQueryTemplate.buildStreamkapQueryTemplateFromConfig(this.sfConnectorConfig));
-        streamingApiFallbackSupplier(
-            StreamingApiFallbackInvoker.INSERT_ROWS_SCHEMA_EVOLUTION_FALLBACK);
+      SchemaEvolutionTargetItems schemaEvolutionTargetItems =
+          insertErrorMapper.mapToSchemaEvolutionItems(insertError, this.channel.getTableName());
+      if (schemaEvolutionTargetItems.hasDataForSchemaEvolution()) {
+        try {
+          schemaEvolutionService.evolveSchemaIfNeeded(
+              schemaEvolutionTargetItems, kafkaSinkRecord,
+                  channel.getTableSchema(),
+                  StreamkapQueryTemplate.buildStreamkapQueryTemplateFromConfig(this.sfConnectorConfig),
+                  String.join(".",this.channel.getSchemaName(), this.channel.getTableName()));
+          streamingApiFallbackSupplier(
+              StreamingApiFallbackInvoker.INSERT_ROWS_SCHEMA_EVOLUTION_FALLBACK);
+        } catch (SnowflakeKafkaConnectorException e) {
+          LOGGER.error(
+              "Error while performing schema evolution for channel:{}", this.getChannelName(), e);
+          if (Objects.equals(e.getCode(), SnowflakeErrors.ERROR_5026.getCode())) {
+            handleError(Collections.singletonList(e), kafkaSinkRecord);
+          } else {
+            throw e;
+          }
+        }
+
         return;
       }
     }
 
+    handleError(
+        insertErrors.stream()
+            .map(InsertValidationResponse.InsertError::getException)
+            .collect(Collectors.toList()),
+        kafkaSinkRecord);
+  }
+
+  private void handleError(List<Exception> insertErrors, SinkRecord kafkaSinkRecord) {
     if (logErrors) {
-      for (InsertValidationResponse.InsertError insertError : insertErrors) {
-        LOGGER.error("Insert Row Error message:{}", insertError.getException().getMessage());
+      for (Exception insertError : insertErrors) {
+        LOGGER.error("Insert Row Error message:{}", insertError.getMessage());
       }
     }
     if (errorTolerance) {
@@ -563,7 +617,6 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         this.kafkaRecordErrorReporter.reportError(
             kafkaSinkRecord,
             insertErrors.stream()
-                .map(InsertValidationResponse.InsertError::getException)
                 .findFirst()
                 .orElseThrow(
                     () ->
@@ -574,18 +627,10 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       final String errMsg =
           String.format(
               "Error inserting Records using Streaming API with msg:%s",
-              insertErrors.get(0).getException().getMessage());
+              insertErrors.get(0).getMessage());
       this.telemetryServiceV2.reportKafkaConnectFatalError(errMsg);
-      throw new DataException(errMsg, insertErrors.get(0).getException());
+      throw new DataException(errMsg, insertErrors.get(0));
     }
-  }
-
-  private List<String> join(
-      List<String> nonNullableColumns, List<String> nullValueForNotNullColNames) {
-    return Lists.newArrayList(
-        Iterables.concat(
-            Optional.ofNullable(nonNullableColumns).orElse(ImmutableList.of()),
-            Optional.ofNullable(nullValueForNotNullColNames).orElse(ImmutableList.of())));
   }
 
   // TODO: SNOW-529755 POLL committed offsets in background thread
@@ -635,7 +680,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
                     LOGGER.error(
                         "[OFFSET_TOKEN_FALLBACK] Failed to open Channel/fetch offsetToken for"
                             + " channel:{}, exception:{}",
-                        this.getChannelNameFormatV1(),
+                        this.getChannelName(),
                         event.getException().toString()))
             .build();
 
@@ -646,7 +691,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
                 LOGGER.error(
                     "[OFFSET_TOKEN_RETRY_FAILSAFE] Failure to fetch offsetToken even after retry"
                         + " and fallback from snowflake for channel:{}, elapsedTimeSeconds:{}",
-                    this.getChannelNameFormatV1(),
+                    this.getChannelName(),
                     event.getElapsedTime().get(SECONDS),
                     event.getException()))
         .compose(offsetTokenRetryPolicy)
@@ -674,7 +719,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     LOGGER.warn(
         "{} Fetching offsetToken after re-opening the channel:{}",
         streamingApiFallbackInvoker,
-        this.getChannelNameFormatV1());
+        this.getChannelName());
     long offsetRecoveredFromSnowflake = fetchLatestOffsetFromChannel(newChannel);
 
     resetChannelMetadataAfterRecovery(
@@ -706,7 +751,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
           "{} Channel:{}, offset token is NULL, will attempt to use offset managed by the connector"
               + ", consumer offset: {}",
           streamingApiFallbackInvoker,
-          this.getChannelNameFormatV1(),
+          this.getChannelName(),
           this.currentConsumerGroupOffset.get());
     }
 
@@ -715,6 +760,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
             ? currentConsumerGroupOffset.get()
             : offsetRecoveredFromSnowflake + 1L;
     if (offsetToResetInKafka == NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE) {
+      this.channel = newChannel;
       return;
     }
 
@@ -735,7 +781,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
         "{} Channel:{}, setting sinkTaskOffset to {}, offsetPersistedInSnowflake to {},"
             + " processedOffset = {}",
         streamingApiFallbackInvoker,
-        this.getChannelNameFormatV1(),
+        this.getChannelName(),
         offsetToResetInKafka,
         offsetRecoveredFromSnowflake,
         offsetRecoveredFromSnowflake);
@@ -752,9 +798,8 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
    */
   private SnowflakeStreamingIngestChannel reopenChannel(
       final StreamingApiFallbackInvoker streamingApiFallbackInvoker) {
-    LOGGER.warn(
-        "{} Re-opening channel:{}", streamingApiFallbackInvoker, this.getChannelNameFormatV1());
-    return Preconditions.checkNotNull(openChannelForTable());
+    LOGGER.warn("{} Re-opening channel:{}", streamingApiFallbackInvoker, this.getChannelName());
+    return Preconditions.checkNotNull(openChannelForTable(this.enableSchemaEvolution));
   }
 
   /**
@@ -768,8 +813,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
    *     snowflake.
    */
   private long fetchLatestCommittedOffsetFromSnowflake() {
-    LOGGER.debug(
-        "Fetching last committed offset for partition channel:{}", this.getChannelNameFormatV1());
+    LOGGER.debug("Fetching last committed offset for partition channel:{}", this.getChannelName());
     SnowflakeStreamingIngestChannel channelToGetOffset = this.channel;
     return fetchLatestOffsetFromChannel(channelToGetOffset);
   }
@@ -779,9 +823,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     try {
       offsetToken = channel.getLatestCommittedOffsetToken();
       LOGGER.info(
-          "Fetched offsetToken for channelName:{}, offset:{}",
-          this.getChannelNameFormatV1(),
-          offsetToken);
+          "Fetched offsetToken for channelName:{}, offset:{}", this.getChannelName(), offsetToken);
       return offsetToken == null
           ? NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE
           : Long.parseLong(offsetToken);
@@ -789,7 +831,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       LOGGER.error(
           "The offsetToken string does not contain a parsable long:{} for channel:{}",
           offsetToken,
-          this.getChannelNameFormatV1());
+          this.getChannelName());
       throw new ConnectException(ex);
     }
   }
@@ -807,20 +849,47 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
    *
    * @return new channel which was fetched after open/reopen
    */
-  private SnowflakeStreamingIngestChannel openChannelForTable() {
+  private SnowflakeStreamingIngestChannel openChannelForTable(boolean schemaEvolutionEnabled) {
+    // SKIP_BATCH is necessary to avoid race condition in the schematization flow
+    OpenChannelRequest.OnErrorOption onErrorOption =
+        schemaEvolutionEnabled
+            ? OpenChannelRequest.OnErrorOption.SKIP_BATCH
+            : OpenChannelRequest.OnErrorOption.CONTINUE;
+
+    String sName=this.sfConnectorConfig.get(Utils.SF_SCHEMA);
+    String tName=this.tableName;
+    if(this.tableName.contains(".")){
+      String[] parts = this.tableName.split("\\.");
+      if(parts.length>=2){
+        sName = parts[parts.length-2];
+        tName = parts[parts.length-1];
+      }
+    }
     OpenChannelRequest channelRequest =
-        OpenChannelRequest.builder(this.channelNameFormatV1)
+        OpenChannelRequest.builder(this.channelName)
             .setDBName(this.sfConnectorConfig.get(Utils.SF_DATABASE))
-            .setSchemaName(this.sfConnectorConfig.get(Utils.SF_SCHEMA))
-            .setTableName(this.tableName)
-            .setOnErrorOption(OpenChannelRequest.OnErrorOption.CONTINUE)
+            .setSchemaName(sName)
+            .setTableName(tName)
+            .setOnErrorOption(onErrorOption)
             .setOffsetTokenVerificationFunction(StreamingUtils.offsetTokenVerificationFunction)
             .build();
+
     LOGGER.info(
-        "Opening a channel with name:{} for table name:{}",
-        this.channelNameFormatV1,
-        this.tableName);
-    return streamingIngestClient.openChannel(channelRequest);
+        "Opening a channel with name:{} for table name:{}", this.channelName, this.tableName);
+
+    try {
+      return OpenChannelRetryPolicy.executeWithRetry(
+          () -> {
+            recreateClientIfNeeded();
+            return streamingIngestClient.openChannel(channelRequest);
+          },
+          this.channelName);
+    } catch (RuntimeException e) {
+      LOGGER.error(
+          "Failed to open channel {} after retries: {}", this.channelName, e.getMessage(), e);
+      // rethrow the original exception when retry limit exceeded
+      throw e;
+    }
   }
 
   @Override
@@ -835,11 +904,11 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
       final String errMsg =
           String.format(
               "Failure closing Streaming Channel name:%s msg:%s",
-              this.getChannelNameFormatV1(), e.getMessage());
+              this.getChannelName(), e.getMessage());
       this.telemetryServiceV2.reportKafkaConnectFatalError(errMsg);
       LOGGER.error(
           "Closing Streaming Channel={} encountered an exception {}: {} {}",
-          this.getChannelNameFormatV1(),
+          this.getChannelName(),
           e.getClass(),
           e.getMessage(),
           Arrays.toString(e.getStackTrace()));
@@ -877,7 +946,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     String errMsg =
         String.format(
             "Failure closing Streaming Channel name:%s msg:%s",
-            this.getChannelNameFormatV1(), cause.getMessage());
+            this.getChannelName(), cause.getMessage());
     this.telemetryServiceV2.reportKafkaConnectFatalError(errMsg);
 
     // Only SFExceptions are swallowed. If a channel-related error occurs, it shouldn't fail a
@@ -886,7 +955,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     if (cause instanceof SFException) {
       LOGGER.warn(
           "Closing Streaming Channel={} encountered an exception {}: {} {}",
-          this.getChannelNameFormatV1(),
+          this.getChannelName(),
           cause.getClass(),
           cause.getMessage(),
           Arrays.toString(cause.getStackTrace()));
@@ -905,7 +974,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
   // ------ GETTERS ------ //
 
   @Override
-  public String getChannelNameFormatV1() {
+  public String getChannelName() {
     return this.channel.getFullyQualifiedName();
   }
 
@@ -913,7 +982,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
   public String toString() {
     return MoreObjects.toStringHelper(this)
         .add("offsetPersistedInSnowflake", this.offsetPersistedInSnowflake)
-        .add("channelName", this.getChannelNameFormatV1())
+        .add("channelName", this.getChannelName())
         .add("isStreamingIngestClientClosed", this.streamingIngestClient.isClosed())
         .toString();
   }
@@ -962,7 +1031,7 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
   }
 
   @Override
-  public void setLatestConsumerOffset(long consumerOffset) {
+  public void setLatestConsumerGroupOffset(long consumerOffset) {
     if (consumerOffset > this.currentConsumerGroupOffset.get()) {
       this.currentConsumerGroupOffset.set(consumerOffset);
     }
@@ -1056,7 +1125,9 @@ public class DirectTopicPartitionChannel implements TopicPartitionChannel {
     INSERT_ROWS_SCHEMA_EVOLUTION_FALLBACK,
     ;
 
-    /** @return Used to LOG which API tried to invoke fallback function. */
+    /**
+     * @return Used to LOG which API tried to invoke fallback function.
+     */
     @Override
     public String toString() {
       return "[" + this.name() + "]";

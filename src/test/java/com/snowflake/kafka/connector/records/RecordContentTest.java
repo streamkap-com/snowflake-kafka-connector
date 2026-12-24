@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.snowflake.kafka.connector.builder.SinkRecordBuilder;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
@@ -17,10 +21,6 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.Map;
 import java.util.stream.Stream;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.type.TypeReference;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaAndValue;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -137,7 +137,7 @@ public class RecordContentTest {
   public void recordService_getProcessedRecordForSnowpipe_whenInvalidSchema_throwException(
       Schema schema, Object value) {
     // given
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     SinkRecord record =
         SinkRecordBuilder.forTopicPartition(TOPIC, PARTITION)
             .withValueSchema(schema)
@@ -162,7 +162,7 @@ public class RecordContentTest {
   @MethodSource("invalidPutKeyInputSource")
   public void recordService_putKey_whenInvalidInput_throwException(Schema keySchema, Object key) {
     // given
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     SinkRecord record =
         SinkRecordBuilder.forTopicPartition(TOPIC, PARTITION)
             .withKeySchema(keySchema)
@@ -200,7 +200,7 @@ public class RecordContentTest {
   @Test
   public void recordService_convertToJson_returnDefaultValue() {
     Schema schema = SchemaBuilder.int32().optional().defaultValue(123).build();
-    Assertions.assertEquals("123", RecordService.convertToJson(schema, null, false).toString());
+    Assertions.assertEquals("null", RecordService.convertToJson(schema, null, false).toString());
   }
 
   @Test
@@ -216,10 +216,9 @@ public class RecordContentTest {
 
   @Test
   public void testSchematizationStringField() throws JsonProcessingException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, true);
     SnowflakeJsonConverter jsonConverter = new SnowflakeJsonConverter();
 
-    service.setEnableSchematization(true);
     String value = "{\"name\":\"sf\",\"answer\":42}";
     byte[] valueContents = (value).getBytes(StandardCharsets.UTF_8);
     SchemaAndValue sv = jsonConverter.toConnectData(TOPIC, valueContents);
@@ -237,10 +236,9 @@ public class RecordContentTest {
 
   @Test
   public void testSchematizationArrayOfObject() throws JsonProcessingException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, true);
     SnowflakeJsonConverter jsonConverter = new SnowflakeJsonConverter();
 
-    service.setEnableSchematization(true);
     String value =
         "{\"players\":[{\"name\":\"John Doe\",\"age\":30},{\"name\":\"Jane Doe\",\"age\":30}]}";
     byte[] valueContents = (value).getBytes(StandardCharsets.UTF_8);
@@ -257,10 +255,9 @@ public class RecordContentTest {
 
   @Test
   public void testColumnNameFormatting() throws JsonProcessingException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, true);
     SnowflakeJsonConverter jsonConverter = new SnowflakeJsonConverter();
 
-    service.setEnableSchematization(true);
     String value = "{\"\\\"NaMe\\\"\":\"sf\",\"AnSwEr\":42}";
     byte[] valueContents = (value).getBytes(StandardCharsets.UTF_8);
     SchemaAndValue sv = jsonConverter.toConnectData(TOPIC, valueContents);
@@ -341,7 +338,7 @@ public class RecordContentTest {
   private void testGetProcessedRecordRunner(
       SinkRecord record, String expectedRecordContent, String expectedRecordMetadataKey)
       throws JsonProcessingException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     Map<String, Object> recordData = service.getProcessedRecordForStreamingIngest(record);
 
     assertEquals(2, recordData.size());

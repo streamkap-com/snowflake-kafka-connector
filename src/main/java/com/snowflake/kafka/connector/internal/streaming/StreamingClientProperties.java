@@ -21,6 +21,7 @@ import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_MAX_CLIENT_LAG;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_MAX_MEMORY_LIMIT_IN_BYTES;
+import static net.snowflake.ingest.utils.ParameterProvider.ENABLE_ICEBERG_STREAMING;
 import static net.snowflake.ingest.utils.ParameterProvider.MAX_CHANNEL_SIZE_IN_BYTES;
 import static net.snowflake.ingest.utils.ParameterProvider.MAX_CLIENT_LAG;
 import static net.snowflake.ingest.utils.ParameterProvider.MAX_MEMORY_LIMIT_IN_BYTES;
@@ -46,6 +47,7 @@ import net.snowflake.ingest.utils.Constants;
 public class StreamingClientProperties {
   public static final String STREAMING_CLIENT_PREFIX_NAME = "KC_CLIENT_";
   public static final String DEFAULT_CLIENT_NAME = "DEFAULT_CLIENT";
+  public static final String STREAMING_CLIENT_STREAMKAP_NAME = "Streamkap_Snowpipe_Streaming";
 
   private static final KCLogger LOGGER = new KCLogger(StreamingClientProperties.class.getName());
 
@@ -61,6 +63,8 @@ public class StreamingClientProperties {
   public final Properties clientProperties;
   public final String clientName;
   public final Map<String, Object> parameterOverrides;
+
+  public final boolean isIcebergEnabled;
 
   /**
    * Creates non-null properties, client name and parameter overrides for the {@link
@@ -80,12 +84,18 @@ public class StreamingClientProperties {
 
     this.clientProperties = StreamingUtils.convertConfigForStreamingClient(connectorConfig);
 
-    this.clientName =
-        STREAMING_CLIENT_PREFIX_NAME
-            + connectorConfig.getOrDefault(Utils.NAME, DEFAULT_CLIENT_NAME);
+    this.isIcebergEnabled = Utils.isIcebergEnabled(connectorConfig);
+
+    // Using a fixed client name for easier identification in Snowflake UI
+    this.clientName = StreamingClientProperties.STREAMING_CLIENT_STREAMKAP_NAME;
+//        STREAMING_CLIENT_PREFIX_NAME
+//            + connectorConfig.getOrDefault(Utils.NAME, DEFAULT_CLIENT_NAME);
 
     // Override only if the streaming client properties are explicitly set in config
     this.parameterOverrides = new HashMap<>();
+    if (isIcebergEnabled) {
+      parameterOverrides.put(ENABLE_ICEBERG_STREAMING, "true");
+    }
     Optional<String> snowpipeStreamingMaxClientLag =
         Optional.ofNullable(connectorConfig.get(SNOWPIPE_STREAMING_MAX_CLIENT_LAG));
     snowpipeStreamingMaxClientLag.ifPresent(
@@ -225,7 +235,8 @@ public class StreamingClientProperties {
   public boolean equals(Object other) {
     return other.getClass().equals(StreamingClientProperties.class)
         && ((StreamingClientProperties) other).clientProperties.equals(this.clientProperties)
-        && ((StreamingClientProperties) other).parameterOverrides.equals(this.parameterOverrides);
+        && ((StreamingClientProperties) other).parameterOverrides.equals(this.parameterOverrides)
+        && ((StreamingClientProperties) other).isIcebergEnabled == this.isIcebergEnabled;
   }
 
   /**
@@ -236,6 +247,6 @@ public class StreamingClientProperties {
    */
   @Override
   public int hashCode() {
-    return Objects.hash(this.clientProperties, this.parameterOverrides);
+    return Objects.hash(this.clientProperties, this.parameterOverrides, this.isIcebergEnabled);
   }
 }

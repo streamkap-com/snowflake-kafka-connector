@@ -17,6 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.snowflake.kafka.connector.builder.SinkRecordBuilder;
@@ -30,8 +32,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaAndValue;
@@ -61,7 +61,7 @@ abstract class AbstractMetaColumnTest {
 
   @Test
   public void testKey() throws IOException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     SchemaAndValue input = getJsonInputData();
     long timestamp = System.currentTimeMillis();
 
@@ -103,7 +103,7 @@ abstract class AbstractMetaColumnTest {
             .withTimestamp(System.currentTimeMillis(), timestampType)
             .build();
 
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     service.setMetadataConfig(new SnowflakeMetadataConfig(config));
 
     // when
@@ -152,7 +152,7 @@ abstract class AbstractMetaColumnTest {
 
     Map<String, String> config = ImmutableMap.of(SNOWFLAKE_METADATA_ALL, "false");
 
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     service.setMetadataConfig(new SnowflakeMetadataConfig(config));
 
     // when
@@ -164,7 +164,7 @@ abstract class AbstractMetaColumnTest {
 
   @Test
   public void testTimeStamp() throws IOException {
-    RecordService service = new RecordService();
+    RecordService service = RecordServiceFactory.createRecordService(false, false);
     SchemaAndValue input = getJsonInputData();
     long timestamp = System.currentTimeMillis();
 

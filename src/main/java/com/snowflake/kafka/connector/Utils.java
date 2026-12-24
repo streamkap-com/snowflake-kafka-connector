@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019 Snowflake Inc. All rights reserved.
+ * Copyright (c) 2024 Snowflake Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the
  * "License"); you may not use this file except in compliance
@@ -16,6 +16,7 @@
  */
 package com.snowflake.kafka.connector;
 
+import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ICEBERG_ENABLED;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT;
 
 import com.google.common.collect.ImmutableMap;
@@ -24,7 +25,6 @@ import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.OAuthConstants;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import com.snowflake.kafka.connector.internal.SnowflakeInternalOperations;
-import com.snowflake.kafka.connector.internal.SnowflakeURL;
 import com.snowflake.kafka.connector.internal.streaming.IngestionMethodConfig;
 import java.io.BufferedReader;
 import java.io.File;
@@ -38,9 +38,11 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLEncoder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
@@ -65,7 +67,7 @@ import org.apache.kafka.common.config.ConfigValue;
 public class Utils {
 
   // Connector version, change every release
-  public static final String VERSION = "2.4.0";
+  public static final String VERSION = "3.5.6";
 
   // connector parameter list
   public static final String NAME = "name";
@@ -82,6 +84,7 @@ public class Utils {
   public static final String SF_OAUTH_CLIENT_ID = "snowflake.oauth.client.id";
   public static final String SF_OAUTH_CLIENT_SECRET = "snowflake.oauth.client.secret";
   public static final String SF_OAUTH_REFRESH_TOKEN = "snowflake.oauth.refresh.token";
+  public static final String SF_OAUTH_TOKEN_ENDPOINT = "snowflake.oauth.token.endpoint";
 
   // authenticator type
   public static final String SNOWFLAKE_JWT = "snowflake_jwt";
@@ -133,9 +136,17 @@ public class Utils {
   public static final String TARGET_LAG_CONF = "dynamic.table.target.lag";
   public static final String CLEANUP_TASK_SCHEDULE_CONF = "cleanup.task.schedule";
   public static final String CREATE_SQL_EXECUTE_CONF = "create.sql.execute";
+  public static final String SQL_DT_TABLE_NAME_CONF = "sql.table.name";
+  public static final String CREATE_SQL_DATA_CONF = "create.sql.data";
   public static final String TOPICS_MAP_CONF = "topics.config.map";
   public static final String SCHEMA_CHANGE_CHECK_MS = "schema.changes.check.interval.ms";
   public static final String APPLY_DYNAMIC_TABLE_SCRIPT_CONF = "apply.dynamic.table.script";
+  public static final String CREATE_SCHEMA_AUTO = "create.schema.auto";
+
+  // ENG-1450
+  public static final String LEGACY_TIMESTAMP_MAPPING_ENABLED = "snowflake.legacy.timestamp.mapping.enabled";
+  public static final Boolean LEGACY_TIMESTAMP_MAPPING_DEFAULT = false;
+  // ENG-1450 END
 
   private static final KCLogger LOGGER = new KCLogger(Utils.class.getName());
 
@@ -152,54 +163,125 @@ public class Utils {
   }
 
   /**
-   * check the connector version from Maven repo, report if any update version is available.
+   * Check the connector version from Maven repo, report if any update version is available.
    *
    * <p>A URl connection timeout is added in case Maven repo is not reachable in a proxy'd
-   * environment. Returning false from this method doesnt have any side effects to start the
+   * environment. Returning false from this method doesn't have any side effects to start the
    * connector.
+   *
+   * <p>Version upgrade logic:
+   *
+   * <ul>
+   *   <li>For versions &lt; 4.0.0: Only suggest versions &lt; 4.0.0 (stay within major version)
+   *   <li>For versions &gt;= 4.0.0: Suggest any version &gt; 4.0.0
+   *   <li>Never suggest RC (release candidate) versions
+   * </ul>
    */
   static boolean checkConnectorVersion() {
-    LOGGER.info("Current Snowflake Kafka Connector Version: {}", VERSION);
+    return checkConnectorVersion(VERSION, fetchAvailableVersionsFromMaven());
+  }
+
+  /**
+   * Check connector version with provided current version and available versions.
+   *
+   * @param currentVersionString current version string
+   * @param availableVersions list of available version strings from Maven
+   */
+  static boolean checkConnectorVersion(
+      String currentVersionString, List<String> availableVersions) {
+    LOGGER.info("Current Snowflake Kafka Connector Version: {}", currentVersionString);
     try {
-      String latestVersion = null;
-      int largestNumber = 0;
+      SemanticVersion currentVersion = new SemanticVersion(currentVersionString);
+      String recommendedVersion = findRecommendedVersion(currentVersion, availableVersions);
+
+      if (recommendedVersion != null) {
+        LOGGER.warn(
+            "Connector update is available, please upgrade Snowflake Kafka Connector ({} -> {})."
+                + " Please check release notes for breaking changes and upgrade procedures before"
+                + " installing.",
+            currentVersionString,
+            recommendedVersion);
+      }
+      return true;
+    } catch (Exception e) {
+      LOGGER.warn("can't verify latest connector version\n{}", e.getMessage());
+    }
+    return false;
+  }
+
+  /**
+   * Fetch available versions from Maven repository.
+   *
+   * @return list of available version strings
+   */
+  static List<String> fetchAvailableVersionsFromMaven() {
+    List<String> versions = new ArrayList<>();
+    try {
       URLConnection urlConnection = new URL(MVN_REPO).openConnection();
       urlConnection.setConnectTimeout(5000);
       urlConnection.setReadTimeout(5000);
       InputStream input = urlConnection.getInputStream();
       BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(input));
+
       String line;
-      Pattern pattern = Pattern.compile("(\\d+\\.\\d+\\.\\d+?)");
+      Pattern pattern = Pattern.compile("(\\d+\\.\\d+\\.\\d+(?:-[rR][cC]\\d*)?)");
+
       while ((line = bufferedReader.readLine()) != null) {
         Matcher matcher = pattern.matcher(line);
         if (matcher.find()) {
-          String version = matcher.group(1);
-          String[] numbers = version.split("\\.");
-          int num =
-              Integer.parseInt(numbers[0]) * 10000
-                  + Integer.parseInt(numbers[1]) * 100
-                  + Integer.parseInt(numbers[2]);
-          if (num > largestNumber) {
-            largestNumber = num;
-            latestVersion = version;
-          }
+          versions.add(matcher.group(1));
         }
       }
-
-      if (latestVersion == null) {
-        throw new Exception("can't retrieve version number from Maven repo");
-      } else if (!latestVersion.equals(VERSION)) {
-        LOGGER.warn(
-            "Connector update is available, please upgrade Snowflake Kafka Connector ({} -> {}) ",
-            VERSION,
-            latestVersion);
-      }
     } catch (Exception e) {
-      LOGGER.warn("can't verify latest connector version " + "from Maven Repo\n{}", e.getMessage());
-      return false;
+      LOGGER.warn("Failed to fetch versions from Maven: {}", e.getMessage());
+    }
+    return versions;
+  }
+
+  /**
+   * Find the recommended version to upgrade to based on current version and available versions.
+   * Package-private for testing.
+   *
+   * @param currentVersion the current connector version
+   * @param availableVersions list of available version strings
+   * @return recommended version string, or null if no upgrade is recommended
+   */
+  static String findRecommendedVersion(
+      SemanticVersion currentVersion, List<String> availableVersions) {
+    SemanticVersion highestCompatibleVersion = null;
+
+    for (String versionString : availableVersions) {
+      try {
+        SemanticVersion version = new SemanticVersion(versionString);
+
+        // Skip RC versions
+        if (version.isReleaseCandidate) {
+          continue;
+        }
+
+        // Skip versions that are not greater than current
+        if (version.compareTo(currentVersion) <= 0) {
+          continue;
+        }
+
+        // Apply major version boundary rules
+        if (currentVersion.major < 4) {
+          // For versions < 4.0.0, only suggest versions < 4.0.0
+          if (version.major >= 4) {
+            continue;
+          }
+        }
+
+        // Track the highest compatible version
+        if (highestCompatibleVersion == null || version.compareTo(highestCompatibleVersion) > 0) {
+          highestCompatibleVersion = version;
+        }
+      } catch (IllegalArgumentException e) {
+        LOGGER.warn("Could not parse version string {}", versionString, e);
+      }
     }
 
-    return true;
+    return highestCompatibleVersion != null ? highestCompatibleVersion.toString() : null;
   }
 
   /**
@@ -407,13 +489,65 @@ public class Utils {
   }
 
   /**
+   * @param config config with applied default values
+   * @return true when Iceberg mode is enabled.
+   */
+  public static boolean isIcebergEnabled(Map<String, String> config) {
+    return Boolean.parseBoolean(config.get(ICEBERG_ENABLED));
+  }
+
+  public static boolean isSchematizationEnabled(Map<String, String> config) {
+    return Boolean.parseBoolean(
+        config.get(SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG));
+  }
+
+  /**
+   * @param config config with applied default values
+   * @return role specified in rhe config
+   */
+  public static String role(Map<String, String> config) {
+    return config.get(SF_ROLE);
+  }
+
+  /**
    * Returns whether INGESTION_METHOD_OPT is set to SNOWPIPE_STREAMING. If INGESTION_METHOD_OPT not
    * specified, returns false as default.
    *
    * @param config input config object
    */
-  static boolean isSnowpipeStreamingIngestion(Map<String, String> config) {
+  public static boolean isSnowpipeStreamingIngestion(Map<String, String> config) {
     return !isSnowpipeIngestion(config);
+  }
+
+  /**
+   * Class for returned GeneratedName. isNameFromMap equal to True indicates that the name was
+   * resolved by using the map passed to appropriate function. {@link
+   * Utils#generateTableName(String, Map)}
+   */
+  public static class GeneratedName {
+    private final String name;
+    private final boolean isNameFromMap;
+
+    private GeneratedName(String name, boolean isNameFromMap) {
+      this.name = name;
+      this.isNameFromMap = isNameFromMap;
+    }
+
+    private static GeneratedName fromMap(String name) {
+      return new GeneratedName(name, true);
+    }
+
+    public static GeneratedName generated(String name) {
+      return new GeneratedName(name, false);
+    }
+
+    public String getName() {
+      return name;
+    }
+
+    public boolean isNameFromMap() {
+      return isNameFromMap;
+    }
   }
 
   /**
@@ -424,7 +558,7 @@ public class Utils {
   public static void convertAppName(Map<String, String> config) {
     String appName = config.getOrDefault(SnowflakeSinkConnectorConfig.NAME, "");
     // If appName is empty the following call will throw error
-    String validAppName = generateValidName(appName, new HashMap<String, String>());
+    String validAppName = generateValidName(appName, new HashMap<>());
 
     config.put(SnowflakeSinkConnectorConfig.NAME, validAppName);
   }
@@ -441,6 +575,20 @@ public class Utils {
   }
 
   /**
+   * Verify topic name and generate a valid table name. The returned GeneratedName has a flag
+   * isNameFromMap that indicates if the name was retrieved from the passed topic2table map which
+   * has particular outcomes for the SnowflakeSinkServiceV1
+   *
+   * @param topic input topic name
+   * @param topic2table topic to table map
+   * @return return GeneratedName with valid table name and a flag whether the name was taken from
+   *     the topic2table
+   */
+  public static GeneratedName generateTableName(String topic, Map<String, String> topic2table) {
+    return generateValidNameFromMap(topic, topic2table);
+  }
+
+  /**
    * verify topic name, and generate valid table/application name
    *
    * @param topic input topic name
@@ -448,23 +596,35 @@ public class Utils {
    * @return valid table/application name
    */
   public static String generateValidName(String topic, Map<String, String> topic2table) {
+    return generateValidNameFromMap(topic, topic2table).name;
+  }
+
+  /**
+   * verify topic name, and generate valid table/application name
+   *
+   * @param topic input topic name
+   * @param topic2table topic to table map
+   * @return valid generated table/application name
+   */
+  private static GeneratedName generateValidNameFromMap(
+      String topic, Map<String, String> topic2table) {
     final String PLACE_HOLDER = "_";
     if (topic == null || topic.isEmpty()) {
       throw SnowflakeErrors.ERROR_0020.getException("topic name: " + topic);
     }
     if (topic2table.containsKey(topic)) {
-      return topic2table.get(topic);
+      return GeneratedName.fromMap(topic2table.get(topic));
     }
 
     // try matching regex tables
     for (String regexTopic : topic2table.keySet()) {
       if (topic.matches(regexTopic)) {
-        return topic2table.get(regexTopic);
+        return GeneratedName.fromMap(topic2table.get(regexTopic));
       }
     }
 
     if (Utils.isValidSnowflakeObjectIdentifier(topic)) {
-      return topic;
+      return GeneratedName.generated(topic);
     }
 
     for (Map.Entry<String, String> entry : topic2table.entrySet()) {
@@ -473,7 +633,7 @@ public class Utils {
         String finalTableName = topic.replaceAll(regex, entry.getValue());
         if (Utils.isValidSnowflakeObjectIdentifier(finalTableName)) {
           topic2table.put(topic, finalTableName);
-          return finalTableName;
+          return GeneratedName.generated(finalTableName);
         }
       }
     }
@@ -505,7 +665,7 @@ public class Utils {
     result.append(PLACE_HOLDER);
     result.append(hash);
 
-    return result.toString();
+    return GeneratedName.generated(result.toString());
   }
 
   public static String TOPIC_MATCHER_PREFIX = "REGEX_MATCHER>";
@@ -660,7 +820,10 @@ public class Utils {
    * @return OAuth access token
    */
   public static String getSnowflakeOAuthAccessToken(
-      SnowflakeURL url, String clientId, String clientSecret, String refreshToken) {
+      com.snowflake.kafka.connector.internal.URL url,
+      String clientId,
+      String clientSecret,
+      String refreshToken) {
     return getSnowflakeOAuthToken(
         url,
         clientId,
@@ -687,7 +850,7 @@ public class Utils {
    */
   // TODO: SNOW-895296 Integrate OAuth utils with streaming ingest SDK
   public static String getSnowflakeOAuthToken(
-      SnowflakeURL url,
+      com.snowflake.kafka.connector.internal.URL url,
       String clientId,
       String clientSecret,
       String credential,
@@ -721,8 +884,7 @@ public class Utils {
     final StringEntity entity =
         new StringEntity(payloadString, ContentType.APPLICATION_FORM_URLENCODED);
 
-    HttpPost post =
-        buildOAuthHttpPostRequest(url, OAuthConstants.TOKEN_REQUEST_ENDPOINT, headers, entity);
+    HttpPost post = buildOAuthHttpPostRequest(url, url.path(), headers, entity);
 
     // Request access token
     CloseableHttpClient client = HttpClientBuilder.create().build();
@@ -737,8 +899,7 @@ public class Utils {
                   // Trim surrounding quotation marks
                   return respBody.get(tokenType).toString().replaceAll("^\"|\"$", "");
                 } catch (Exception e) {
-                  throw SnowflakeErrors.ERROR_1004.getException(
-                      "Failed to get Oauth access token after retries");
+                  throw SnowflakeErrors.ERROR_1004.getException(e);
                 }
               })
           .toString();
@@ -756,12 +917,19 @@ public class Utils {
    * @return HttpPost request for OAuth
    */
   public static HttpPost buildOAuthHttpPostRequest(
-      SnowflakeURL url, String path, Map<String, String> headers, StringEntity entity) {
+      com.snowflake.kafka.connector.internal.URL url,
+      String path,
+      Map<String, String> headers,
+      StringEntity entity) {
     // Build post request
     URI uri;
     try {
       uri =
-          new URIBuilder().setHost(url.toString()).setScheme(url.getScheme()).setPath(path).build();
+          new URIBuilder()
+              .setHost(url.hostWithPort())
+              .setScheme(url.getScheme())
+              .setPath(path)
+              .build();
     } catch (URISyntaxException e) {
       throw SnowflakeErrors.ERROR_1004.getException(e);
     }

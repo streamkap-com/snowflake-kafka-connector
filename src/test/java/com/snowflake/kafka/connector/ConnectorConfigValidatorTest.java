@@ -1,24 +1,17 @@
 package com.snowflake.kafka.connector;
 
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_COUNT_RECORDS;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_SIZE_BYTES;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_LOG_ENABLE_CONFIG;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_TOLERANCE_CONFIG;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.JVM_PROXY_HOST;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.JVM_PROXY_PORT;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.NAME;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_DATABASE;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_PRIVATE_KEY;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_SCHEMA;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_URL;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_USER;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_MAX_CLIENT_LAG;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_MAX_MEMORY_LIMIT_IN_BYTES;
+import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.*;
 import static com.snowflake.kafka.connector.Utils.HTTP_NON_PROXY_HOSTS;
+import static com.snowflake.kafka.connector.Utils.HTTP_PROXY_HOST;
+import static com.snowflake.kafka.connector.Utils.HTTP_PROXY_PORT;
+import static com.snowflake.kafka.connector.Utils.HTTP_USE_PROXY;
 import static com.snowflake.kafka.connector.internal.TestUtils.getConfig;
 import static org.assertj.core.api.Assertions.*;
 import static org.junit.Assert.assertEquals;
 
+import com.snowflake.kafka.connector.config.IcebergConfigValidator;
+import com.snowflake.kafka.connector.config.SnowflakeSinkConnectorConfigBuilder;
+import com.snowflake.kafka.connector.config.TopicToTableModeExtractor;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
 import com.snowflake.kafka.connector.internal.streaming.DefaultStreamingConfigValidator;
@@ -41,7 +34,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 public class ConnectorConfigValidatorTest {
 
   private final ConnectorConfigValidator connectorConfigValidator =
-      new DefaultConnectorConfigValidator(new DefaultStreamingConfigValidator());
+      new DefaultConnectorConfigValidator(
+          new DefaultStreamingConfigValidator(), new IcebergConfigValidator());
 
   // subset of valid community converters
   public static final List<Converter> COMMUNITY_CONVERTER_SUBSET =
@@ -63,14 +57,16 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testConfig() {
-    Map<String, String> config = getConfig();
+    Map<String, String> config = SnowflakeSinkConnectorConfigBuilder.snowpipeConfig().build();
     connectorConfigValidator.validateConfig(config);
   }
 
   @Test
   public void testConfig_ConvertedInvalidAppName() {
-    Map<String, String> config = getConfig();
-    config.put(NAME, "testConfig.snowflake-connector");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.snowpipeConfig()
+            .withName("testConfig.snowflake-connector")
+            .build();
 
     Utils.convertAppName(config);
 
@@ -176,21 +172,26 @@ public class ConnectorConfigValidatorTest {
     } else {
       System.clearProperty(HTTP_NON_PROXY_HOSTS);
     }
+
+    // clear properties to prevent other tests from failing
+    System.clearProperty(HTTP_USE_PROXY);
+    System.clearProperty(HTTP_PROXY_HOST);
+    System.clearProperty(HTTP_PROXY_PORT);
   }
 
   @Test
   public void testIllegalTopicMap() {
     Map<String, String> config = getConfig();
-    config.put(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP, "$@#$#@%^$12312");
+    config.put(TOPICS_TABLES_MAP, "$@#$#@%^$12312");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
-        .hasMessageContaining(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP);
+        .hasMessageContaining(TOPICS_TABLES_MAP);
   }
 
   @Test
   public void testIllegalTableName() {
     Map<String, String> config = getConfig();
-    config.put(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP, "topic1:!@#@!#!@");
+    config.put(TOPICS_TABLES_MAP, "topic1:!@#@!#!@");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
         .matches(
@@ -203,7 +204,7 @@ public class ConnectorConfigValidatorTest {
   @Test
   public void testDuplicatedTopic() {
     Map<String, String> config = getConfig();
-    config.put(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP, "topic1:table1,topic1:table2");
+    config.put(TOPICS_TABLES_MAP, "topic1:table1,topic1:table2");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
         .matches(
@@ -216,7 +217,7 @@ public class ConnectorConfigValidatorTest {
   @Test
   public void testDuplicatedTableName() {
     Map<String, String> config = getConfig();
-    config.put(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP, "topic1:table1,topic2:table1");
+    config.put(TOPICS_TABLES_MAP, "topic1:table1,topic2:table1");
     connectorConfigValidator.validateConfig(config);
   }
 
@@ -224,8 +225,22 @@ public class ConnectorConfigValidatorTest {
   public void testNameMapCovered() {
     Map<String, String> config = getConfig();
     config.put(SnowflakeSinkConnectorConfig.TOPICS, "!@#,$%^,test");
-    config.put(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP, "!@#:table1,$%^:table2");
+    config.put(TOPICS_TABLES_MAP, "!@#:table1,$%^:table2");
     connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testTopic2TableCorrectlyDeterminesMode() {
+    Map<String, String> config = getConfig();
+    config.put(TOPICS_TABLES_MAP, "src1:target1,src2:target2,src3:target1");
+    connectorConfigValidator.validateConfig(config);
+    Map<String, String> topic2Table = Utils.parseTopicToTableMap(config.get(TOPICS_TABLES_MAP));
+    assertThat(TopicToTableModeExtractor.determineTopic2TableMode(topic2Table, "src1"))
+        .isEqualTo(TopicToTableModeExtractor.Topic2TableMode.MANY_TOPICS_SINGLE_TABLE);
+    assertThat(TopicToTableModeExtractor.determineTopic2TableMode(topic2Table, "src2"))
+        .isEqualTo(TopicToTableModeExtractor.Topic2TableMode.SINGLE_TOPIC_SINGLE_TABLE);
+    assertThat(TopicToTableModeExtractor.determineTopic2TableMode(topic2Table, "src3"))
+        .isEqualTo(TopicToTableModeExtractor.Topic2TableMode.MANY_TOPICS_SINGLE_TABLE);
   }
 
   @Test
@@ -482,11 +497,10 @@ public class ConnectorConfigValidatorTest {
   // ---------- Streaming Buffer tests ---------- //
   @Test
   public void testStreamingEmptyFlushTime() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.remove(SnowflakeSinkConnectorConfig.BUFFER_FLUSH_TIME_SEC);
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -495,11 +509,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingFlushTimeSmall() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.put(
         SnowflakeSinkConnectorConfig.BUFFER_FLUSH_TIME_SEC,
         (StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_MINIMUM_SEC - 1) + "");
@@ -510,11 +523,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingFlushTimeNotNumber() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.put(SnowflakeSinkConnectorConfig.BUFFER_FLUSH_TIME_SEC, "fdas");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -523,11 +535,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingEmptyBufferSize() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.remove(BUFFER_SIZE_BYTES);
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -536,11 +547,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingEmptyBufferCount() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.remove(BUFFER_COUNT_RECORDS);
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -549,11 +559,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingBufferCountNegative() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.put(BUFFER_COUNT_RECORDS, "-1");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -562,11 +571,10 @@ public class ConnectorConfigValidatorTest {
 
   @Test
   public void testStreamingBufferCountValue() {
-    Map<String, String> config = getConfig();
-    config.put(
-        SnowflakeSinkConnectorConfig.INGESTION_METHOD_OPT,
-        IngestionMethodConfig.SNOWPIPE_STREAMING.toString());
-    config.put(Utils.SF_ROLE, "ACCOUNTADMIN");
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withSingleBufferEnabled(false)
+            .build();
     config.put(BUFFER_COUNT_RECORDS, "adssadsa");
     assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
@@ -825,6 +833,50 @@ public class ConnectorConfigValidatorTest {
   }
 
   @Test
+  public void testEnableStreamingChannelOffsetVerificationConfig() {
+    // given
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withRole("ACCOUNTADMIN")
+            .withChannelOffsetTokenVerificationFunctionEnabled(true)
+            .build();
+
+    // when, then
+    connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testEnableStreamingChannelOffsetVerificationConfig_invalidWithSnowpipe() {
+    // given
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.snowpipeConfig()
+            .withChannelOffsetTokenVerificationFunctionEnabled(true)
+            .build();
+
+    // when, then
+    assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(
+            SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG);
+  }
+
+  @Test
+  public void
+      testEnableStreamingChannelOffsetVerificationConfig_invalidBooleanValue_WithSnowpipeStreaming() {
+    // given
+    Map<String, String> config = SnowflakeSinkConnectorConfigBuilder.streamingConfig().build();
+    config.put(
+        SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG,
+        "INVALID");
+
+    // when, then
+    assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(
+            SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG);
+  }
+
+  @Test
   public void testStreamingProviderOverrideConfig_invalidWithSnowpipe() {
     Map<String, String> config = getConfig();
     config.put(
@@ -849,6 +901,50 @@ public class ConnectorConfigValidatorTest {
     config.put(
         SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
         "a:b,c:d,e:100,f:true");
+    connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testStreamingNameV2Config_invalidWithSnowpipe() {
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.snowpipeConfig().withV2ChannelNaming().build();
+
+    assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(
+            SnowflakeSinkConnectorConfig
+                .SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG);
+  }
+
+  @Test
+  public void testStreamingNameV2Config_invalidWithSnowpipeStreaming_ifMigrationEnabled() {
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withV2toV1ChannelNameMigrationEnabled(true)
+            .withV2ChannelNaming()
+            .build();
+
+    assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(
+            SnowflakeSinkConnectorConfig
+                .SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG);
+  }
+
+  @Test
+  public void testStreamingNameV2Config_validWithSnowpipeStreaming_byDefault() {
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig().withV2ChannelNaming().build();
+    connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testStreamingNameV2Config_validWithSnowpipeStreaming_ifMigrationDisabled() {
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig()
+            .withV2toV1ChannelNameMigrationEnabled(false)
+            .withV2ChannelNaming()
+            .build();
     connectorConfigValidator.validateConfig(config);
   }
 
@@ -910,6 +1006,19 @@ public class ConnectorConfigValidatorTest {
   }
 
   @Test
+  public void testExternalOAuthConfig() {
+    Map<String, String> config =
+        SnowflakeSinkConnectorConfigBuilder.snowpipeConfig()
+            .withAuthenticator(Utils.OAUTH)
+            .withOauthClientId("client_id")
+            .withOauthClientSecret("client_secret")
+            .withOauthRefreshToken("refresh_token")
+            .withOauthTokenEndpoint("token_endpoint")
+            .build();
+    connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
   public void testEmptyClientId() {
     Map<String, String> config = getConfig();
     config.put(SnowflakeSinkConnectorConfig.AUTHENTICATOR_TYPE, Utils.OAUTH);
@@ -955,5 +1064,23 @@ public class ConnectorConfigValidatorTest {
         assert exception.getMessage().contains(configParam);
       }
     }
+  }
+
+  @Test
+  public void testENABLE_REPROCESS_FILES_CLEANUP_valid_value() {
+    Map<String, String> config = getConfig();
+    config.put(SnowflakeSinkConnectorConfig.SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP, "true");
+    connectorConfigValidator.validateConfig(config);
+    config.put(SnowflakeSinkConnectorConfig.SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP, "False");
+    connectorConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testENABLE_REPROCESS_FILES_CLEANUP_invalid_value() {
+    Map<String, String> config = getConfig();
+    config.put(SnowflakeSinkConnectorConfig.SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP, "INVALID");
+    assertThatThrownBy(() -> connectorConfigValidator.validateConfig(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(SnowflakeSinkConnectorConfig.SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP);
   }
 }

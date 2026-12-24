@@ -29,6 +29,7 @@ import com.snowflake.kafka.connector.internal.SnowflakeSinkServiceFactory;
 import com.snowflake.kafka.connector.internal.streaming.IngestionMethodConfig;
 import com.snowflake.kafka.connector.records.SnowflakeMetadataConfig;
 import com.snowflake.kafka.connector.templating.StreamkapQueryTemplate;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -91,6 +92,12 @@ public class SnowflakeSinkTask extends SinkTask {
   private IngestionMethodConfig ingestionMethodConfig;
 
   private StreamkapQueryTemplate streamkapQueryTemplate = new StreamkapQueryTemplate();
+
+  private final SnowflakeSinkTaskAuthorizationExceptionTracker authorizationExceptionTracker =
+      new SnowflakeSinkTaskAuthorizationExceptionTracker();
+
+  // Scheduler for periodic Snowflake connection ping to register partner ID
+  private SnowflakePingScheduler pingScheduler;
 
   /** default constructor, invoked by kafka connect framework */
   public SnowflakeSinkTask() {
@@ -158,6 +165,8 @@ public class SnowflakeSinkTask extends SinkTask {
 
     // generate topic to table map
     this.topic2table = getTopicToTableMap(parsedConfig);
+
+    this.authorizationExceptionTracker.updateStateOnTaskStart(parsedConfig);
 
     // generate metadataConfig table
     SnowflakeMetadataConfig metadataConfig = new SnowflakeMetadataConfig(parsedConfig);
@@ -229,9 +238,16 @@ public class SnowflakeSinkTask extends SinkTask {
             .setErrorReporter(kafkaRecordErrorReporter)
             .setSinkTaskContext(this.context)
             .build();
-    createSchemaIfNotExists(getConnection(),
-            parsedConfig.get(SnowflakeSinkConnectorConfig.SNOWFLAKE_SCHEMA));
+
+    if(Boolean.parseBoolean(parsedConfig.getOrDefault(Utils.CREATE_SCHEMA_AUTO,"false"))) {
+      createSchemaIfNotExists(getConnection(),
+              parsedConfig.get(SnowflakeSinkConnectorConfig.SNOWFLAKE_SCHEMA));
+    }
     this.streamkapQueryTemplate = StreamkapQueryTemplate.buildStreamkapQueryTemplateFromConfig(parsedConfig);
+
+    // Start periodic ping scheduler to register partner ID via JDBC connection
+    this.pingScheduler = new SnowflakePingScheduler(getConnection(), this.taskConfigId, DYNAMIC_LOGGER);
+    this.pingScheduler.start();
 
     DYNAMIC_LOGGER.info(
         "task started, execution time: {} milliseconds",
@@ -254,6 +270,11 @@ public class SnowflakeSinkTask extends SinkTask {
    */
   @Override
   public void stop() {
+    // Stop the ping scheduler
+    if (this.pingScheduler != null) {
+      this.pingScheduler.stop();
+    }
+
     if (this.sink != null) {
       this.sink.stop();
     }
@@ -306,7 +327,10 @@ public class SnowflakeSinkTask extends SinkTask {
    */
   @Override
   public void put(final Collection<SinkRecord> records) {
+    this.authorizationExceptionTracker.throwExceptionIfAuthorizationFailed();
+
     final long recordSize = records.size();
+    DYNAMIC_LOGGER.debug("Calling PUT with {} records", recordSize);
     if (enableRebalancing && recordSize > 0) {
       processRebalancingTest();
     }
@@ -318,7 +342,7 @@ public class SnowflakeSinkTask extends SinkTask {
     streamkapQueryTemplate.checkSchemaChanges(records, this.topic2table, this.conn);
 
     logWarningForPutAndPrecommit(
-        startTime, Utils.formatString("called PUT with {} records", recordSize));
+        startTime, Utils.formatString("called PUT with {} records", recordSize), false);
   }
 
   /**
@@ -334,6 +358,13 @@ public class SnowflakeSinkTask extends SinkTask {
   @Override
   public Map<TopicPartition, OffsetAndMetadata> preCommit(
       Map<TopicPartition, OffsetAndMetadata> offsets) throws RetriableException {
+    DYNAMIC_LOGGER.info("Precommit started for {} partitions", offsets.size());
+
+    if (DYNAMIC_LOGGER.isDebugEnabled()) {
+      DYNAMIC_LOGGER.debug(
+          "Precommit partitions and offsets: {}", Arrays.toString(offsets.entrySet().toArray()));
+    }
+
     long startTime = System.currentTimeMillis();
 
     // return an empty map means that offset commitment is not desired
@@ -359,6 +390,7 @@ public class SnowflakeSinkTask extends SinkTask {
             }
           });
     } catch (Exception e) {
+      this.authorizationExceptionTracker.reportPrecommitException(e);
       this.DYNAMIC_LOGGER.error("PreCommit error: {} ", e.getMessage());
     }
 
@@ -367,11 +399,14 @@ public class SnowflakeSinkTask extends SinkTask {
         Utils.formatString(
             "called PRECOMMIT on all {} partitions, safe to commit {} partitions",
             offsets.size(),
-            committedOffsets.size()));
+            committedOffsets.size()),
+        true);
     return committedOffsets;
   }
 
-  /** @return connector version */
+  /**
+   * @return connector version
+   */
   @Override
   public String version() {
     return Utils.VERSION;
@@ -416,7 +451,7 @@ public class SnowflakeSinkTask extends SinkTask {
     return currTime - startTime;
   }
 
-  void logWarningForPutAndPrecommit(long startTime, String logContent) {
+  void logWarningForPutAndPrecommit(long startTime, String logContent, boolean isPrecommit) {
     final long executionTimeMs = getDurationFromStartMs(startTime);
     String logExecutionContent =
         Utils.formatString("{}, executionTime: {} ms", logContent, executionTimeMs);
@@ -432,7 +467,11 @@ public class SnowflakeSinkTask extends SinkTask {
           logExecutionContent,
           executionTimeMs);
     } else {
-      this.DYNAMIC_LOGGER.debug("Successfully " + logExecutionContent);
+      if (isPrecommit) {
+        this.DYNAMIC_LOGGER.info("Successfully " + logExecutionContent);
+      } else {
+        this.DYNAMIC_LOGGER.debug("Successfully " + logExecutionContent);
+      }
     }
   }
 

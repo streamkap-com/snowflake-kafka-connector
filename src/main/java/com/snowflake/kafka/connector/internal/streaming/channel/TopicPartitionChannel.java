@@ -78,22 +78,7 @@ public interface TopicPartitionChannel extends ExposingInternalsTopicPartitionCh
   /* Return true is channel is closed. Caller should handle the logic for reopening the channel if it is closed. */
   boolean isChannelClosed();
 
-  String getChannelNameFormatV1();
+  String getChannelName();
 
-  // todo it should belong to a buffered channel
-  /**
-   * If difference between current time and previous flush time is more than threshold, insert the
-   * buffered Rows.
-   *
-   * <p>Note: We acquire buffer lock since we copy the buffer.
-   *
-   * <p>Threshold is config parameter: {@link
-   * com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig#BUFFER_FLUSH_TIME_SEC}
-   *
-   * <p>Previous flush time here means last time we called insertRows API with rows present in
-   */
-  void insertBufferedRecordsIfFlushTimeThresholdReached();
-
-  // todo it should belong to a buffered channel
-  void setLatestConsumerOffset(long consumerOffset);
+  void setLatestConsumerGroupOffset(long consumerOffset);
 }

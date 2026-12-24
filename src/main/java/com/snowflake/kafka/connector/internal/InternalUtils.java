@@ -60,7 +60,7 @@ public class InternalUtils {
     if (value == null || (value instanceof String && value.toString().isEmpty())) {
       switch (name.toLowerCase()) {
         case "schemaname":
-          throw SnowflakeErrors.ERROR_0031.getException();
+          throw SnowflakeErrors.ERROR_S0031.getException();
         case "tablename":
           throw SnowflakeErrors.ERROR_0005.getException();
         case "stagename":
@@ -143,6 +143,7 @@ public class InternalUtils {
     String oAuthClientId = "";
     String oAuthClientSecret = "";
     String oAuthRefreshToken = "";
+    String oAuthTokenEndpoint = "";
 
     // OAuth access token
     String token = "";
@@ -180,6 +181,8 @@ public class InternalUtils {
         case Utils.SF_OAUTH_REFRESH_TOKEN:
           oAuthRefreshToken = entry.getValue();
           break;
+        case Utils.SF_OAUTH_TOKEN_ENDPOINT:
+          oAuthTokenEndpoint = entry.getValue();
         default:
           // ignore unrecognized keys
       }
@@ -209,9 +212,14 @@ public class InternalUtils {
       if (oAuthRefreshToken.isEmpty()) {
         throw SnowflakeErrors.ERROR_0028.getException();
       }
+      URL oauthUrl =
+          oAuthTokenEndpoint.isEmpty()
+              ? new SnowflakeURL(conf.get(Utils.SF_URL))
+              : OAuthURL.from(oAuthTokenEndpoint);
+
       String accessToken =
           Utils.getSnowflakeOAuthAccessToken(
-              url, oAuthClientId, oAuthClientSecret, oAuthRefreshToken);
+              oauthUrl, oAuthClientId, oAuthClientSecret, oAuthRefreshToken);
       properties.put(JDBC_TOKEN, accessToken);
     } else {
       throw SnowflakeErrors.ERROR_0029.getException();
@@ -306,6 +314,23 @@ public class InternalUtils {
       }
     }
     return proxyProperties;
+  }
+
+  protected static Properties parseJdbcPropertiesMap(Map<String, String> conf) {
+      String jdbcConfigMapInput = conf.get(SnowflakeSinkConnectorConfig.SNOWFLAKE_JDBC_MAP);
+      Properties properties = new Properties();
+      if (jdbcConfigMapInput == null) {
+        properties.put("application", "JDBC_Streamkap_Snowpipe_Streaming");
+        return properties;
+      }
+      Map<String, String> jdbcMap = Utils.parseCommaSeparatedKeyValuePairs(jdbcConfigMapInput);
+      boolean hasApplicationKey = jdbcMap.keySet().stream()
+              .anyMatch(k -> k.equalsIgnoreCase("application"));
+      if (!hasApplicationKey) {
+          jdbcMap.put("application", "JDBC_Streamkap_Snowpipe_Streaming");
+      }
+      properties.putAll(jdbcMap);
+      return properties;
   }
 
   /**

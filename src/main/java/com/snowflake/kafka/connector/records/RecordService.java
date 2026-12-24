@@ -16,35 +16,15 @@
  */
 package com.snowflake.kafka.connector.records;
 
-import static com.snowflake.kafka.connector.Utils.TABLE_COLUMN_CONTENT;
-import static com.snowflake.kafka.connector.Utils.TABLE_COLUMN_METADATA;
-
-import com.fasterxml.jackson.databind.node.DoubleNode;
-import com.google.common.annotations.VisibleForTesting;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig;
-import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
-import java.math.BigDecimal;
-import java.nio.ByteBuffer;
-import java.text.SimpleDateFormat;
-import java.time.Clock;
-import java.time.Instant;
-import java.util.Arrays;
-import java.util.Base64;
-import java.util.Collection;
-import java.util.HashMap;
-import java.util.HexFormat;
-import java.util.Iterator;
-import java.util.Map;
-import java.util.TimeZone;
-import javax.annotation.Nullable;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.node.ArrayNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.node.JsonNodeFactory;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.connect.data.ConnectSchema;
 import org.apache.kafka.connect.data.Date;
@@ -58,14 +38,40 @@ import org.apache.kafka.connect.header.Header;
 import org.apache.kafka.connect.header.Headers;
 import org.apache.kafka.connect.sink.SinkRecord;
 
+import javax.annotation.Nullable;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.text.SimpleDateFormat;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * Process records output JSON format: <i>{ "meta": { "offset": 123, "topic": "topic name",
  * "partition": 123, "key":"key name" } "content": "record content" }</i>
  */
 public class RecordService {
+
+  private static final String DEBEZIUM_DATE = "io.debezium.time.Date";
+  private static final String DEBEZIUM_TIME = "io.debezium.time.Time";
+  private static final String DEBEZIUM_MICROTIME = "io.debezium.time.MicroTime";
+  private static final String DEBEZIUM_NANOTIME = "io.debezium.time.NanoTime";
+  private static final String DEBEZIUM_TIMESTAMP = "io.debezium.time.Timestamp";
+  private static final String DEBEZIUM_MICROTIMESTAMP = "io.debezium.time.MicroTimestamp";
+  private static final String DEBEZIUM_NANOTIMESTAMP = "io.debezium.time.NanoTimestamp";
+
   private final KCLogger LOGGER = new KCLogger(RecordService.class.getName());
 
-  private static final ObjectMapper MAPPER = new ObjectMapper();
+  private final ObjectMapper mapper;
 
   // deleted private to use these values in test
   static final String OFFSET = "offset";
@@ -79,10 +85,13 @@ public class RecordService {
   private static final String KEY_SCHEMA_ID = "key_schema_id";
   static final String HEADERS = "headers";
 
-  private boolean enableSchematization = false;
+  private final StreamingRecordMapper streamingRecordMapper;
   private boolean autoSchematization = true;
   private SnowflakeSinkConnectorConfig.BehaviorOnNullValues behaviorOnNullValues =
       SnowflakeSinkConnectorConfig.BehaviorOnNullValues.DEFAULT;
+
+  private static final ConcurrentHashMap<Class<?>, Optional<Schema.Type>> SCHEMA_TYPE_CACHE =
+      new ConcurrentHashMap<>();
 
   // For each task, we require a separate instance of SimpleDataFormat, since they are not
   // inherently thread safe
@@ -106,35 +115,19 @@ public class RecordService {
   // This class is designed to work with empty metadata config map
   private SnowflakeMetadataConfig metadataConfig = new SnowflakeMetadataConfig();
 
-  RecordService(Clock clock) {
+  RecordService(Clock clock, StreamingRecordMapper streamingRecordMapper, ObjectMapper mapper) {
     this.clock = clock;
+    this.streamingRecordMapper = streamingRecordMapper;
+    this.mapper = mapper;
   }
 
   /** Creates a record service with a UTC {@link Clock}. */
-  public RecordService() {
-    this(Clock.systemUTC());
+  RecordService(StreamingRecordMapper streamingRecordMapper, ObjectMapper mapper) {
+    this(Clock.systemUTC(), streamingRecordMapper, mapper);
   }
 
   public void setMetadataConfig(SnowflakeMetadataConfig metadataConfigIn) {
     metadataConfig = metadataConfigIn;
-  }
-
-  /**
-   * extract enableSchematization from the connector config and set the value for the recordService
-   *
-   * <p>The extracted boolean is returned for external usage.
-   *
-   * @param connectorConfig the connector config map
-   * @return a boolean indicating whether schematization is enabled
-   */
-  public boolean setAndGetEnableSchematizationFromConfig(
-      final Map<String, String> connectorConfig) {
-    if (connectorConfig.containsKey(SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG)) {
-      this.enableSchematization =
-          Boolean.parseBoolean(
-              connectorConfig.get(SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG));
-    }
-    return this.enableSchematization;
   }
 
 /**
@@ -154,18 +147,6 @@ public boolean setAndGetAutoSchematizationFromConfig(
   }
   return this.autoSchematization;
 }
-
-  /**
-   * Directly set the enableSchematization through param
-   *
-   * <p>This method is only for testing
-   *
-   * @param enableSchematization whether we should enable schematization or not
-   */
-  @VisibleForTesting
-  public void setEnableSchematization(final boolean enableSchematization) {
-    this.enableSchematization = enableSchematization;
-  }
 
   /**
    * process given SinkRecord, only support snowflake converters
@@ -191,7 +172,7 @@ public boolean setAndGetAutoSchematizationFromConfig(
       valueContent = (SnowflakeRecordContent) record.value();
     }
 
-    ObjectNode meta = MAPPER.createObjectNode();
+    ObjectNode meta = mapper.createObjectNode();
     if (metadataConfig.topicFlag) {
       meta.put(TOPIC, record.topic());
     }
@@ -236,10 +217,10 @@ public boolean setAndGetAutoSchematizationFromConfig(
   public String getProcessedRecordForSnowpipe(SinkRecord record) {
     SnowflakeTableRow row =
         processRecord(
-            record, /*connectorPushTime=*/ null); // ConnectorPushTime is not used for Snowpipe.
+            record, /* connectorPushTime= */ null); // ConnectorPushTime is not used for Snowpipe.
     StringBuilder buffer = new StringBuilder();
     for (JsonNode node : row.content.getData()) {
-      ObjectNode data = MAPPER.createObjectNode();
+      ObjectNode data = mapper.createObjectNode();
       data.set(CONTENT, node);
       if (metadataConfig.allFlag) {
         data.set(META, row.metadata);
@@ -267,69 +248,12 @@ public boolean setAndGetAutoSchematizationFromConfig(
   public Map<String, Object> getProcessedRecordForStreamingIngest(SinkRecord record)
       throws JsonProcessingException {
     SnowflakeTableRow row = processRecord(record, clock.instant());
-    final Map<String, Object> streamingIngestRow = new HashMap<>();
-    for (JsonNode node : row.content.getData()) {
-      if (enableSchematization) {
-        streamingIngestRow.putAll(getMapFromJsonNodeForStreamingIngest(node));
-      } else {
-        streamingIngestRow.put(TABLE_COLUMN_CONTENT, MAPPER.writeValueAsString(node));
-      }
-      if (metadataConfig.allFlag) {
-        streamingIngestRow.put(TABLE_COLUMN_METADATA, MAPPER.writeValueAsString(row.metadata));
-      }
-    }
 
-    return streamingIngestRow;
-  }
-
-  private Map<String, Object> getMapFromJsonNodeForStreamingIngest(JsonNode node)
-      throws JsonProcessingException {
-    final Map<String, Object> streamingIngestRow = new HashMap<>();
-
-    // return empty if tombstone record
-    if (node.isEmpty()) {
-      return streamingIngestRow;
-    }
-
-    Iterator<String> columnNames = node.fieldNames();
-    while (columnNames.hasNext()) {
-      String columnName = columnNames.next();
-      JsonNode columnNode = node.get(columnName);
-      Object columnValue;
-      if (columnNode.isTextual()) {
-        columnValue = columnNode.textValue();
-      } else if (columnNode.isBinary()) {
-        byte[] binaryValue = Base64.getDecoder().decode(columnNode.asText());
-        columnValue = HexFormat.of().formatHex(binaryValue);
-      } else if (columnNode.isNull()) {
-        columnValue = null;
-      }
-      //BEGIN: ENG-355/aqemia-snowflake-missing-records
-      else if (columnNode.isDouble() && columnNode.doubleValue() == Double.POSITIVE_INFINITY) {
-        columnValue = "inf"; // corelate with net.snowflake.ingest.streaming.internal.DataValidationUtil.validateAndParseReal
-      } else if (columnNode.isDouble() && columnNode.doubleValue() == Double.NEGATIVE_INFINITY) {
-        columnValue = "-inf";
-      } else if (columnNode.isDouble() && columnNode.doubleValue() == Double.NaN) {
-        columnValue = "nan";
-      }
-      // END: ENG-355/aqemia-snowflake-missing-records
-      else {
-        columnValue = MAPPER.writeValueAsString(columnNode);
-      }
-      // while the value is always dumped into a string, the Streaming Ingest SDK
-      // will transform the value according to its type in the table
-      streamingIngestRow.put(Utils.quoteNameIfNeeded(columnName), columnValue);
-    }
-    // Thrown an exception if the input JsonNode is not in the expected format
-    if (streamingIngestRow.isEmpty()) {
-      throw SnowflakeErrors.ERROR_0010.getException(
-          "Not able to convert node to Snowpipe Streaming input format");
-    }
-    return streamingIngestRow;
+    return streamingRecordMapper.processSnowflakeRecord(row, metadataConfig.allFlag);
   }
 
   /** For now there are two columns one is content and other is metadata. Both are Json */
-  private static class SnowflakeTableRow {
+  static class SnowflakeTableRow {
     // This can be a JsonNode but we will keep this as is.
     private final SnowflakeRecordContent content;
     private final JsonNode metadata;
@@ -337,6 +261,14 @@ public boolean setAndGetAutoSchematizationFromConfig(
     public SnowflakeTableRow(SnowflakeRecordContent content, JsonNode metadata) {
       this.content = content;
       this.metadata = metadata;
+    }
+
+    public SnowflakeRecordContent getContent() {
+      return content;
+    }
+
+    public JsonNode getMetadata() {
+      return metadata;
     }
   }
 
@@ -366,7 +298,7 @@ public boolean setAndGetAutoSchematizationFromConfig(
       if (keyData.length == 1) {
         meta.set(KEY, keyData[0]);
       } else {
-        ArrayNode keyNode = MAPPER.createArrayNode();
+        ArrayNode keyNode = mapper.createArrayNode();
         keyNode.addAll(Arrays.asList(keyData));
         meta.set(KEY, keyNode);
       }
@@ -381,12 +313,49 @@ public boolean setAndGetAutoSchematizationFromConfig(
     }
   }
 
-  static JsonNode parseHeaders(Headers headers) {
-    ObjectNode result = MAPPER.createObjectNode();
+  private JsonNode parseHeaders(Headers headers) {
+    ObjectNode result = mapper.createObjectNode();
     for (Header header : headers) {
       result.set(header.key(), convertToJson(header.schema(), header.value(), false));
     }
     return result;
+  }
+
+  private static final long NANOS_PER_SECOND = 1_000_000_000L;
+  private static final long NANOS_PER_MILLI = 1_000_000L;
+  private static final long NANOS_PER_MICRO = 1_000L;
+
+  private static JsonNode convertDebeziumTimeToTextNode(long value, long nanosMultiplier) {
+    return JsonNodeFactory.instance.textNode(
+        LocalTime.ofNanoOfDay(value * nanosMultiplier).format(DateTimeFormatter.ISO_LOCAL_TIME));
+  }
+
+  private static JsonNode convertDebeziumDateToTextNode(long value) {
+    return JsonNodeFactory.instance.textNode(
+        LocalDate.ofEpochDay(value).format(DateTimeFormatter.ISO_LOCAL_DATE));
+  }
+
+  // Epoch count (value units since 1970-01-01T00:00:00Z, each unit nanosMultiplier nanoseconds) to
+  // an ISO-8601 UTC string. Shared by Connect Timestamp (epoch millis via Timestamp.fromLogical) and
+  // Debezium Timestamp/MicroTimestamp/NanoTimestamp, which use the same epoch encoding.
+  private static JsonNode convertEpochToTimestampTextNode(long value, long nanosMultiplier) {
+    // ENG-2589: emit an explicit UTC offset (…Z), not a bare local date-time. Debezium
+    // Timestamp/Micro/Nano are epoch-based (a UTC instant); an offset-less string is ambiguous, and
+    // the Snowpipe Streaming ingest SDK parses it via LocalDateTime.atZone(<hardcoded LA default>) →
+    // a DST-gap +1h shift on typed TIMESTAMP columns. ISO_OFFSET_DATE_TIME makes the value
+    // self-describing (SDK takes its OffsetDateTime/UTC branch) while keeping the same fraction
+    // handling (nanoseconds preserved). TIME/DATE helpers stay offset-less by design.
+    //
+    // Split into whole seconds and nano-of-second before scaling: value * nanosMultiplier
+    // overflows a long outside ~1677-09-21..2262-04-11 and silently wraps to a wrong date
+    // (e.g. MySQL 0001-01-01 became 1754-08-30). floorDiv/floorMod keep negatives correct.
+    long unitsPerSecond = NANOS_PER_SECOND / nanosMultiplier;
+    return JsonNodeFactory.instance.textNode(
+        Instant.ofEpochSecond(
+                Math.floorDiv(value, unitsPerSecond),
+                Math.floorMod(value, unitsPerSecond) * nanosMultiplier)
+            .atZone(ZoneOffset.UTC)
+            .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
   }
 
   /**
@@ -404,7 +373,7 @@ public boolean setAndGetAutoSchematizationFromConfig(
           == null) // Any schema is valid and we don't have a default, so treat this as an optional
         // schema
         return null;
-      if (schema.defaultValue() != null)
+      if (!schema.isOptional() && schema.defaultValue() != null)
         return convertToJson(schema, schema.defaultValue(), isStreaming);
       if (schema.isOptional()) return JsonNodeFactory.instance.nullNode();
       throw SnowflakeErrors.ERROR_5015.getException(
@@ -415,9 +384,11 @@ public boolean setAndGetAutoSchematizationFromConfig(
     try {
       final Schema.Type schemaType;
       if (schema == null) {
-        Schema.Type primitiveType = ConnectSchema.schemaType(value.getClass());
-        if (primitiveType != null) {
-          schemaType = primitiveType;
+        Optional<Schema.Type> cachedType =
+            SCHEMA_TYPE_CACHE.computeIfAbsent(
+                value.getClass(), clazz -> Optional.ofNullable(ConnectSchema.schemaType(clazz)));
+        if (cachedType.isPresent()) {
+          schemaType = cachedType.get();
         } else {
           if (value instanceof java.util.Date) {
             schema = Timestamp.SCHEMA;
@@ -445,11 +416,41 @@ public boolean setAndGetAutoSchematizationFromConfig(
                 isStreaming ? TIME_FORMAT_STREAMING : TIME_FORMAT;
             return JsonNodeFactory.instance.textNode(format.get().format((java.util.Date) value));
           }
+          if (schema != null && DEBEZIUM_DATE.equals(schema.name())) {
+            return convertDebeziumDateToTextNode((Integer) value);
+          }
+          if (schema != null && DEBEZIUM_TIME.equals(schema.name())) {
+            return convertDebeziumTimeToTextNode((Integer) value, NANOS_PER_MILLI);
+          }
           return JsonNodeFactory.instance.numberNode((Integer) value);
         case INT64:
-          if (schema != null && Timestamp.LOGICAL_NAME.equals(schema.name())) {
-            return JsonNodeFactory.instance.numberNode(
-                Timestamp.fromLogical(schema, (java.util.Date) value));
+          if (schema != null) {
+            String name = schema.name();
+            if (Timestamp.LOGICAL_NAME.equals(name)) {
+              // STR-4728: emit a string, not a number — Iceberg's typed parser rejects a raw Long
+              // for TIMESTAMP columns (classic tables tolerate either).
+              // Emit an ISO-8601 UTC string, not the epoch-millis digits upstream v3.5.4 sends: the
+              // ingest SDK guesses the unit of a numeric string from its magnitude (seconds below
+              // ~1 year from 1970, microseconds beyond ~1000 years), so 1969-12-31 landed as
+              // 1967-04-07 and 9999-12-31 as 1978-01-11. Same format as the Debezium branches.
+              return convertEpochToTimestampTextNode(
+                  Timestamp.fromLogical(schema, (java.util.Date) value), NANOS_PER_MILLI);
+            }
+            if (DEBEZIUM_MICROTIME.equals(name)) {
+              return convertDebeziumTimeToTextNode((Long) value, NANOS_PER_MICRO);
+            }
+            if (DEBEZIUM_NANOTIME.equals(name)) {
+              return convertDebeziumTimeToTextNode((Long) value, 1L);
+            }
+            if (DEBEZIUM_TIMESTAMP.equals(name)) {
+              return convertEpochToTimestampTextNode((Long) value, NANOS_PER_MILLI);
+            }
+            if (DEBEZIUM_MICROTIMESTAMP.equals(name)) {
+              return convertEpochToTimestampTextNode((Long) value, NANOS_PER_MICRO);
+            }
+            if (DEBEZIUM_NANOTIMESTAMP.equals(name)) {
+              return convertEpochToTimestampTextNode((Long) value, 1L);
+            }
           }
           return JsonNodeFactory.instance.numberNode((Long) value);
         case FLOAT32:
@@ -541,11 +542,11 @@ public boolean setAndGetAutoSchematizationFromConfig(
         case STRUCT:
           {
             Struct struct = (Struct) value;
-            if (struct.schema() != schema)
+            if (!struct.schema().equals(schema))
               throw SnowflakeErrors.ERROR_5015.getException("Mismatching schema.");
             ObjectNode obj = JsonNodeFactory.instance.objectNode();
             for (Field field : schema.fields()) {
-              obj.set(field.name(), convertToJson(field.schema(), struct.get(field), isStreaming));
+              obj.set(field.name(), convertToJson(field.schema(), struct.getWithoutDefault(field.name()), isStreaming));
             }
             return obj;
           }
@@ -557,6 +558,7 @@ public boolean setAndGetAutoSchematizationFromConfig(
           "Invalid type for " + schema.type() + ": " + value.getClass());
     }
   }
+
 
   /**
    * Returns true if we want to skip this record since the value is null or it is an empty json

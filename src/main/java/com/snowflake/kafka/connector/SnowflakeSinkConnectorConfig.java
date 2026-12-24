@@ -22,7 +22,6 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.streaming.IngestionMethodConfig;
-import com.snowflake.kafka.connector.internal.streaming.StreamingUtils;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -30,24 +29,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.kafka.common.config.ConfigDef;
-import org.apache.kafka.common.config.ConfigDef.Importance;
-import org.apache.kafka.common.config.ConfigDef.Type;
-import org.apache.kafka.common.config.ConfigException;
 
-/**
- * SnowflakeSinkConnectorConfig class is used for specifying the set of expected configurations. For
- * each configuration, we can specify the name, the type, the default value, the documentation, the
- * group information, the order in the group, the width of the configuration value, and the name
- * suitable for display in the UI.
- */
+/** A class representing config given by the user */
 public class SnowflakeSinkConnectorConfig {
 
-  static final String NAME = Utils.NAME;
+  public static final String NAME = Utils.NAME;
   public static final String TOPICS = "topics";
 
   // Connector config
-  private static final String CONNECTOR_CONFIG = "Connector Config";
-  static final String TOPICS_TABLES_MAP = "snowflake.topic2table.map";
+  public static final String TOPICS_TABLES_MAP = "snowflake.topic2table.map";
 
   // For tombstone records
   public static final String BEHAVIOR_ON_NULL_VALUES_CONFIG = "behavior.on.null.values";
@@ -63,20 +53,19 @@ public class SnowflakeSinkConnectorConfig {
 
   public static final String BUFFER_COUNT_RECORDS = "buffer.count.records";
   public static final long BUFFER_COUNT_RECORDS_DEFAULT = 10000;
-  public static final long BUFFER_COUNT_RECORDS_MIN = 1;
 
   // Snowflake connection and database config
-  private static final String SNOWFLAKE_LOGIN_INFO = "Snowflake Login Info";
-  static final String SNOWFLAKE_URL = Utils.SF_URL;
-  static final String SNOWFLAKE_USER = Utils.SF_USER;
-  static final String SNOWFLAKE_PRIVATE_KEY = Utils.SF_PRIVATE_KEY;
-  static final String SNOWFLAKE_DATABASE = Utils.SF_DATABASE;
-  static final String SNOWFLAKE_SCHEMA = Utils.SF_SCHEMA;
-  static final String SNOWFLAKE_PRIVATE_KEY_PASSPHRASE = Utils.PRIVATE_KEY_PASSPHRASE;
-  static final String AUTHENTICATOR_TYPE = Utils.SF_AUTHENTICATOR;
-  static final String OAUTH_CLIENT_ID = Utils.SF_OAUTH_CLIENT_ID;
-  static final String OAUTH_CLIENT_SECRET = Utils.SF_OAUTH_CLIENT_SECRET;
-  static final String OAUTH_REFRESH_TOKEN = Utils.SF_OAUTH_REFRESH_TOKEN;
+  public static final String SNOWFLAKE_URL = Utils.SF_URL;
+  public static final String SNOWFLAKE_USER = Utils.SF_USER;
+  public static final String SNOWFLAKE_PRIVATE_KEY = Utils.SF_PRIVATE_KEY;
+  public static final String SNOWFLAKE_DATABASE = Utils.SF_DATABASE;
+  public static final String SNOWFLAKE_SCHEMA = Utils.SF_SCHEMA;
+  public static final String SNOWFLAKE_PRIVATE_KEY_PASSPHRASE = Utils.PRIVATE_KEY_PASSPHRASE;
+  public static final String AUTHENTICATOR_TYPE = Utils.SF_AUTHENTICATOR;
+  public static final String OAUTH_CLIENT_ID = Utils.SF_OAUTH_CLIENT_ID;
+  public static final String OAUTH_CLIENT_SECRET = Utils.SF_OAUTH_CLIENT_SECRET;
+  public static final String OAUTH_REFRESH_TOKEN = Utils.SF_OAUTH_REFRESH_TOKEN;
+  public static final String OAUTH_TOKEN_ENDPOINT = Utils.SF_OAUTH_TOKEN_ENDPOINT;
 
   // For Snowpipe Streaming client
   public static final String SNOWFLAKE_ROLE = Utils.SF_ROLE;
@@ -89,9 +78,8 @@ public class SnowflakeSinkConnectorConfig {
   public static final String SCHEMATIZATION_AUTO_DOC =
       "If true, use snowflake automatic schema evolution feature."
           + "NOTE: you need to grant evolve schema to " + SNOWFLAKE_USER;
-  
+
   // Proxy Info
-  private static final String PROXY_INFO = "Proxy Info";
   public static final String JVM_PROXY_HOST = "jvm.proxy.host";
   public static final String JVM_PROXY_PORT = "jvm.proxy.port";
   public static final String JVM_NON_PROXY_HOSTS = "jvm.nonProxy.hosts";
@@ -99,13 +87,15 @@ public class SnowflakeSinkConnectorConfig {
   public static final String JVM_PROXY_PASSWORD = "jvm.proxy.password";
 
   // JDBC logging directory Info (environment variable)
-  static final String SNOWFLAKE_JDBC_LOG_DIR = "JDBC_LOG_DIR";
+  public static final String SNOWFLAKE_JDBC_LOG_DIR = "JDBC_LOG_DIR";
 
   // JDBC trace Info (environment variable)
   public static final String SNOWFLAKE_JDBC_TRACE = "JDBC_TRACE";
 
+  // JDBC properties map
+  public static final String SNOWFLAKE_JDBC_MAP = "snowflake.jdbc.map";
+
   // Snowflake Metadata Flags
-  private static final String SNOWFLAKE_METADATA_FLAGS = "Snowflake Metadata Flags";
   public static final String SNOWFLAKE_METADATA_CREATETIME = "snowflake.metadata.createtime";
   public static final String SNOWFLAKE_METADATA_TOPIC = "snowflake.metadata.topic";
   public static final String SNOWFLAKE_METADATA_OFFSET_AND_PARTITION =
@@ -134,22 +124,39 @@ public class SnowflakeSinkConnectorConfig {
   public static final String SNOWPIPE_FILE_CLEANER_FIX_ENABLED =
       "snowflake.snowpipe.v2CleanerEnabled";
   public static final String SNOWPIPE_FILE_CLEANER_THREADS = "snowflake.snowpipe.v2CleanerThreads";
+  // how often to run v2 cleaner
+  // low value may cause hitting "too many requests - 429 status code" while querying the internal
+  // stage
+  // setting it higher may be cost-effective when no messages land on a partition
+  // (https://snowflakecomputing.atlassian.net/browse/SNOW-1904571)
+  public static final String SNOWPIPE_FILE_CLEANER_INTERVAL_SECONDS =
+      "snowflake.snowpipe.v2CleanerIntervalSeconds";
 
   public static final boolean SNOWPIPE_FILE_CLEANER_FIX_ENABLED_DEFAULT = true;
   public static final int SNOWPIPE_FILE_CLEANER_THREADS_DEFAULT = 1;
+  public static final long SNOWPIPE_FILE_CLEANER_INTERVAL_SECONDS_DEFAULT = 61;
+
+  public static final String SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP =
+      "snowflake.snowpipe.v1Cleaner.enable.reprocessFiles.cleanup";
+  public static final boolean SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP_DEFAULT = true;
+
+  public static final String SNOWPIPE_SINGLE_TABLE_MULTIPLE_TOPICS_FIX_ENABLED =
+      "snowflake.snowpipe.stageFileNameExtensionEnabled";
+  public static final boolean SNOWPIPE_SINGLE_TABLE_MULTIPLE_TOPICS_FIX_ENABLED_DEFAULT = true;
 
   // Whether to close streaming channels in parallel.
   public static final String SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL =
       "snowflake.streaming.closeChannelsInParallel.enabled";
-  public static final boolean SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL_DEFAULT = false;
+  public static final boolean SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL_DEFAULT = true;
 
   // This is the streaming max client lag which can be defined in config
   public static final String SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER =
       "snowflake.streaming.enable.single.buffer";
 
-  public static final boolean SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER_DEFAULT = false;
+  public static final boolean SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER_DEFAULT = true;
   public static final String SNOWPIPE_STREAMING_MAX_CLIENT_LAG =
       "snowflake.streaming.max.client.lag";
+  public static final int SNOWPIPE_STREAMING_MAX_CLIENT_LAG_SECONDS_DEFAULT = 30;
 
   public static final String SNOWPIPE_STREAMING_MAX_MEMORY_LIMIT_IN_BYTES =
       "snowflake.streaming.max.memory.limit.bytes";
@@ -157,18 +164,15 @@ public class SnowflakeSinkConnectorConfig {
   public static final String SNOWPIPE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP =
       "snowflake.streaming.client.provider.override.map";
 
+  // Iceberg
+  public static final String ICEBERG_ENABLED = "snowflake.streaming.iceberg.enabled";
+  public static final boolean ICEBERG_ENABLED_DEFAULT_VALUE = false;
+
   // TESTING
   public static final String REBALANCING = "snowflake.test.rebalancing";
   public static final boolean REBALANCING_DEFAULT = false;
 
   private static final KCLogger LOGGER = new KCLogger(SnowflakeSinkConnectorConfig.class.getName());
-
-  private static final ConfigDef.Validator nonEmptyStringValidator = new ConfigDef.NonEmptyString();
-  private static final ConfigDef.Validator topicToTableValidator = new TopicToTableValidator();
-  private static final ConfigDef.Validator KAFKA_PROVIDER_VALIDATOR = new KafkaProviderValidator();
-
-  private static final ConfigDef.Validator STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP_VALIDATOR =
-      new CommaSeparatedKeyValueValidator();
 
   // For error handling
   public static final String ERROR_GROUP = "ERRORS";
@@ -211,12 +215,43 @@ public class SnowflakeSinkConnectorConfig {
       "enable.streaming.channel.offset.migration";
   public static final String ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DISPLAY =
       "Enable Streaming Channel Offset Migration";
-  public static final boolean ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DEFAULT = true;
+  public static final boolean ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DEFAULT = false;
   public static final String ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DOC =
       "This config is used to enable/disable streaming channel offset migration logic. If true, we"
           + " will migrate offset token from channel name format V2 to name format v1. V2 channel"
-          + " format is deprecated and V1 will be used always, disabling this config could have"
-          + " ramifications. Please consult Snowflake support before setting this to false.";
+          + " format is deprecated and V1 will be used unless explicit usage of V2 format is"
+          + " enabled, disabling this config could have ramifications. Please consult Snowflake"
+          + " support before setting this to false.";
+
+  // related to ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_CONFIG /
+  // enable.streaming.channel.offset.migration above
+  public static final String SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG =
+      "snowflake.streaming.channel.name.include.connector.name";
+  public static final String SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_DISPLAY =
+      "Include the Connector Name in streaming channel name";
+  public static final boolean SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_DEFAULT =
+      false;
+  public static final String SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_DOC =
+      "If enabled, the Snowflake Streaming channel names are prefixed with the connector name. This"
+          + " config enables/disables usage of channel names that were used solely in Kafka"
+          + " Connector versions 2.1.0 and 2.1.1 and is intended for users that previously used"
+          + " these versions and did not update the connector since. IMPORTANT: Enabling this"
+          + " config in any other case will result in data duplication. Cannot be used together"
+          + " with `enable.streaming.channel.offset.migration=true`";
+
+  public static final String ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG =
+      "enable.streaming.channel.offset.verification";
+  public static final String ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_DISPLAY =
+      "Enable streaming channel offset verification function";
+  public static final boolean ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_DEFAULT = true;
+  public static final String ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_DOC =
+      "Whether to enable streaming channel offset verification function. The function checks only"
+          + " for incremental offsets (might contain gaps) and might signal false positives in case"
+          + " of SMT. Can only be set if Streaming Snowpipe is enabled";
+
+  public static final String ENABLE_TASK_FAIL_ON_AUTHORIZATION_ERRORS =
+      "enable.task.fail.on.authorization.errors";
+  public static final boolean ENABLE_TASK_FAIL_ON_AUTHORIZATION_ERRORS_DEFAULT = false;
 
   // MDC logging header
   public static final String ENABLE_MDC_LOGGING_CONFIG = "enable.mdc.logging";
@@ -261,6 +296,12 @@ public class SnowflakeSinkConnectorConfig {
           SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER,
           SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER_DEFAULT,
           "");
+
+      setFieldToDefaultValues(
+          config,
+          SNOWPIPE_STREAMING_MAX_CLIENT_LAG,
+          SNOWPIPE_STREAMING_MAX_CLIENT_LAG_SECONDS_DEFAULT,
+          "seconds");
     }
   }
 
@@ -279,493 +320,11 @@ public class SnowflakeSinkConnectorConfig {
    * @param key name of the key to be retrieved
    * @return property value or null
    */
-  static String getProperty(final Map<String, String> config, final String key) {
+  public static String getProperty(final Map<String, String> config, final String key) {
     if (config.containsKey(key) && !config.get(key).isEmpty()) {
       return config.get(key);
     } else {
       return null;
-    }
-  }
-
-  public static ConfigDef newConfigDef() {
-    return new ConfigDef()
-        // snowflake login info
-        .define(
-            SNOWFLAKE_URL,
-            Type.STRING,
-            null,
-            nonEmptyStringValidator,
-            Importance.HIGH,
-            "Snowflake account url",
-            SNOWFLAKE_LOGIN_INFO,
-            0,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_URL)
-        .define(
-            SNOWFLAKE_USER,
-            Type.STRING,
-            null,
-            nonEmptyStringValidator,
-            Importance.HIGH,
-            "Snowflake user name",
-            SNOWFLAKE_LOGIN_INFO,
-            1,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_USER)
-        .define(
-            SNOWFLAKE_PRIVATE_KEY,
-            Type.PASSWORD,
-            "",
-            Importance.HIGH,
-            "Private key for Snowflake user",
-            SNOWFLAKE_LOGIN_INFO,
-            2,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_PRIVATE_KEY)
-        .define(
-            SNOWFLAKE_PRIVATE_KEY_PASSPHRASE,
-            Type.PASSWORD,
-            "",
-            Importance.LOW,
-            "Passphrase of private key if encrypted",
-            SNOWFLAKE_LOGIN_INFO,
-            3,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_PRIVATE_KEY_PASSPHRASE)
-        .define(
-            SNOWFLAKE_DATABASE,
-            Type.STRING,
-            null,
-            nonEmptyStringValidator,
-            Importance.HIGH,
-            "Snowflake database name",
-            SNOWFLAKE_LOGIN_INFO,
-            4,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_DATABASE)
-        .define(
-            SNOWFLAKE_SCHEMA,
-            Type.STRING,
-            null,
-            nonEmptyStringValidator,
-            Importance.HIGH,
-            "Snowflake database schema name",
-            SNOWFLAKE_LOGIN_INFO,
-            5,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_SCHEMA)
-        .define(
-            SNOWFLAKE_ROLE,
-            Type.STRING,
-            null,
-            nonEmptyStringValidator,
-            Importance.LOW,
-            "Snowflake role: snowflake.role.name",
-            SNOWFLAKE_LOGIN_INFO,
-            6,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_ROLE)
-        .define(
-            AUTHENTICATOR_TYPE,
-            Type.STRING, // TODO: SNOW-889748 change to enum and add validator
-            Utils.SNOWFLAKE_JWT,
-            Importance.LOW,
-            "Authenticator for JDBC and streaming ingest sdk",
-            SNOWFLAKE_LOGIN_INFO,
-            7,
-            ConfigDef.Width.NONE,
-            AUTHENTICATOR_TYPE)
-        .define(
-            OAUTH_CLIENT_ID,
-            Type.STRING,
-            "",
-            Importance.HIGH,
-            "Client id of target OAuth integration",
-            SNOWFLAKE_LOGIN_INFO,
-            8,
-            ConfigDef.Width.NONE,
-            OAUTH_CLIENT_ID)
-        .define(
-            OAUTH_CLIENT_SECRET,
-            Type.STRING,
-            "",
-            Importance.HIGH,
-            "Client secret of target OAuth integration",
-            SNOWFLAKE_LOGIN_INFO,
-            9,
-            ConfigDef.Width.NONE,
-            OAUTH_CLIENT_SECRET)
-        .define(
-            OAUTH_REFRESH_TOKEN,
-            Type.STRING,
-            "",
-            Importance.HIGH,
-            "Refresh token for OAuth",
-            SNOWFLAKE_LOGIN_INFO,
-            10,
-            ConfigDef.Width.NONE,
-            OAUTH_REFRESH_TOKEN)
-        // proxy
-        .define(
-            JVM_PROXY_HOST,
-            Type.STRING,
-            "",
-            Importance.LOW,
-            "JVM option: https.proxyHost",
-            PROXY_INFO,
-            0,
-            ConfigDef.Width.NONE,
-            JVM_PROXY_HOST)
-        .define(
-            JVM_PROXY_PORT,
-            Type.STRING,
-            "",
-            Importance.LOW,
-            "JVM option: https.proxyPort",
-            PROXY_INFO,
-            1,
-            ConfigDef.Width.NONE,
-            JVM_PROXY_PORT)
-        .define(
-            JVM_NON_PROXY_HOSTS,
-            Type.STRING,
-            "",
-            Importance.LOW,
-            "JVM option: http.nonProxyHosts",
-            PROXY_INFO,
-            2,
-            ConfigDef.Width.NONE,
-            JVM_NON_PROXY_HOSTS)
-        .define(
-            JVM_PROXY_USERNAME,
-            Type.STRING,
-            "",
-            Importance.LOW,
-            "JVM proxy username",
-            PROXY_INFO,
-            3,
-            ConfigDef.Width.NONE,
-            JVM_PROXY_USERNAME)
-        .define(
-            JVM_PROXY_PASSWORD,
-            Type.STRING,
-            "",
-            Importance.LOW,
-            "JVM proxy password",
-            PROXY_INFO,
-            4,
-            ConfigDef.Width.NONE,
-            JVM_PROXY_PASSWORD)
-        // Connector Config
-        .define(
-            TOPICS_TABLES_MAP,
-            Type.STRING,
-            "",
-            topicToTableValidator,
-            Importance.LOW,
-            "Map of topics to tables (optional). Format : comma-separated tuples, e.g."
-                + " <topic-1>:<table-1>,<topic-2>:<table-2>,... \n"
-                + "Generic regex matching is possible using the following syntax:"
-                + Utils.TOPIC_MATCHER_PREFIX + "^[^.]\\w+.\\w+.(.*):$1\n"
-                + "NOTE: topics names cannot contain \":\" or \",\" so the regex should not contain these characters either\n",
-            CONNECTOR_CONFIG,
-            0,
-            ConfigDef.Width.NONE,
-            TOPICS_TABLES_MAP)
-        .define(
-            BUFFER_COUNT_RECORDS,
-            Type.LONG,
-            BUFFER_COUNT_RECORDS_DEFAULT,
-            ConfigDef.Range.atLeast(1),
-            Importance.LOW,
-            "Number of records buffered in memory per partition before triggering Snowflake"
-                + " ingestion",
-            CONNECTOR_CONFIG,
-            1,
-            ConfigDef.Width.NONE,
-            BUFFER_COUNT_RECORDS)
-        .define(
-            BUFFER_SIZE_BYTES,
-            Type.LONG,
-            BUFFER_SIZE_BYTES_DEFAULT,
-            ConfigDef.Range.atLeast(1),
-            Importance.LOW,
-            "Cumulative size of records buffered in memory per partition before triggering"
-                + " Snowflake ingestion",
-            CONNECTOR_CONFIG,
-            2,
-            ConfigDef.Width.NONE,
-            BUFFER_SIZE_BYTES)
-        .define(
-            BUFFER_FLUSH_TIME_SEC,
-            Type.LONG,
-            BUFFER_FLUSH_TIME_SEC_DEFAULT,
-            ConfigDef.Range.atLeast(StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_MINIMUM_SEC),
-            Importance.LOW,
-            "The time in seconds to flush cached data",
-            CONNECTOR_CONFIG,
-            3,
-            ConfigDef.Width.NONE,
-            BUFFER_FLUSH_TIME_SEC)
-        .define(
-            SNOWFLAKE_METADATA_ALL,
-            Type.BOOLEAN,
-            SNOWFLAKE_METADATA_DEFAULT,
-            Importance.LOW,
-            "Flag to control whether there is metadata collected. If set to false, all metadata"
-                + " will be dropped",
-            SNOWFLAKE_METADATA_FLAGS,
-            0,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_METADATA_ALL)
-        .define(
-            SNOWFLAKE_METADATA_CREATETIME,
-            Type.BOOLEAN,
-            SNOWFLAKE_METADATA_DEFAULT,
-            Importance.LOW,
-            "Flag to control whether createtime is collected in snowflake metadata",
-            SNOWFLAKE_METADATA_FLAGS,
-            1,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_METADATA_CREATETIME)
-        .define(
-            SNOWFLAKE_METADATA_TOPIC,
-            Type.BOOLEAN,
-            SNOWFLAKE_METADATA_DEFAULT,
-            Importance.LOW,
-            "Flag to control whether kafka topic name is collected in snowflake metadata",
-            SNOWFLAKE_METADATA_FLAGS,
-            2,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_METADATA_TOPIC)
-        .define(
-            SNOWFLAKE_METADATA_OFFSET_AND_PARTITION,
-            Type.BOOLEAN,
-            SNOWFLAKE_METADATA_DEFAULT,
-            Importance.LOW,
-            "Flag to control whether kafka partition and offset are collected in snowflake"
-                + " metadata",
-            SNOWFLAKE_METADATA_FLAGS,
-            3,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_METADATA_OFFSET_AND_PARTITION)
-        .define(
-            SNOWFLAKE_STREAMING_METADATA_CONNECTOR_PUSH_TIME,
-            Type.BOOLEAN,
-            SNOWFLAKE_STREAMING_METADATA_CONNECTOR_PUSH_TIME_DEFAULT,
-            Importance.LOW,
-            "Flag to control whether ConnectorPushTime is collected in snowflake metadata for"
-                + " Snowpipe Streaming",
-            SNOWFLAKE_METADATA_FLAGS,
-            4,
-            ConfigDef.Width.NONE,
-            SNOWFLAKE_STREAMING_METADATA_CONNECTOR_PUSH_TIME)
-        .define(
-            PROVIDER_CONFIG,
-            Type.STRING,
-            KafkaProvider.UNKNOWN.name(),
-            KAFKA_PROVIDER_VALIDATOR,
-            Importance.LOW,
-            "Whether kafka is running on Confluent code, self hosted or other managed service")
-        .define(
-            BEHAVIOR_ON_NULL_VALUES_CONFIG,
-            Type.STRING,
-            BehaviorOnNullValues.DEFAULT.toString(),
-            BehaviorOnNullValues.VALIDATOR,
-            Importance.LOW,
-            "How to handle records with a null value (i.e. Kafka tombstone records)."
-                + " Valid options are 'DEFAULT' and 'IGNORE'.",
-            CONNECTOR_CONFIG,
-            4,
-            ConfigDef.Width.NONE,
-            BEHAVIOR_ON_NULL_VALUES_CONFIG)
-        .define(
-            JMX_OPT,
-            ConfigDef.Type.BOOLEAN,
-            JMX_OPT_DEFAULT,
-            ConfigDef.Importance.HIGH,
-            "Whether to enable JMX MBeans for custom SF metrics")
-        .define(
-            REBALANCING,
-            Type.BOOLEAN,
-            REBALANCING_DEFAULT,
-            Importance.LOW,
-            "Whether to trigger a rebalancing by exceeding the max poll interval (Used only in"
-                + " testing)")
-        .define(
-            INGESTION_METHOD_OPT,
-            Type.STRING,
-            INGESTION_METHOD_DEFAULT_SNOWPIPE,
-            IngestionMethodConfig.VALIDATOR,
-            Importance.LOW,
-            "Acceptable values for Ingestion: SNOWPIPE or Streaming ingest respectively",
-            CONNECTOR_CONFIG,
-            5,
-            ConfigDef.Width.NONE,
-            INGESTION_METHOD_OPT)
-        .define(
-            SNOWPIPE_FILE_CLEANER_FIX_ENABLED,
-            Type.BOOLEAN,
-            SNOWPIPE_FILE_CLEANER_FIX_ENABLED_DEFAULT,
-            Importance.LOW,
-            "Whether to use new file cleaner for snowpipe data ingestion")
-        .define(
-            SNOWPIPE_FILE_CLEANER_THREADS,
-            Type.INT,
-            SNOWPIPE_FILE_CLEANER_THREADS_DEFAULT,
-            Importance.LOW,
-            "Defines number of worker threads to associate with the cleaner task. By default there"
-                + " is one cleaner per topic's partition and they all share one worker thread")
-        .define(
-            SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL,
-            Type.BOOLEAN,
-            SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL_DEFAULT,
-            Importance.MEDIUM,
-            "Whether to close Snowpipe Streaming channels in parallel during task shutdown or"
-                + " rebalancing")
-        .define(
-            SNOWPIPE_STREAMING_MAX_CLIENT_LAG,
-            Type.LONG,
-            StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_MINIMUM_SEC,
-            ConfigDef.Range.atLeast(StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_MINIMUM_SEC),
-            Importance.LOW,
-            "Decide how often the buffer in the Ingest SDK will be flushed",
-            CONNECTOR_CONFIG,
-            6,
-            ConfigDef.Width.NONE,
-            SNOWPIPE_STREAMING_MAX_CLIENT_LAG)
-        .define(
-            SNOWPIPE_STREAMING_MAX_MEMORY_LIMIT_IN_BYTES,
-            Type.LONG,
-            SNOWPIPE_STREAMING_MAX_MEMORY_LIMIT_IN_BYTES_DEFAULT,
-            Importance.LOW,
-            "Memory limit for ingest sdk client in bytes.")
-        .define(
-            SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER,
-            Type.BOOLEAN,
-            SNOWPIPE_STREAMING_ENABLE_SINGLE_BUFFER_DEFAULT,
-            Importance.LOW,
-            "When enabled, it will disable kafka connector buffer and only use ingest sdk buffer"
-                + " instead of both.")
-        .define(
-            SNOWPIPE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
-            Type.STRING,
-            "",
-            STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP_VALIDATOR,
-            Importance.LOW,
-            "Map of Key value pairs representing Streaming Client Properties to Override. These are"
-                + " optional and recommended to use ONLY after consulting Snowflake Support. Format"
-                + " : comma-separated tuples, e.g.:"
-                + " MAX_CLIENT_LAG:5000,other_key:value...",
-            CONNECTOR_CONFIG,
-            0,
-            ConfigDef.Width.NONE,
-            SNOWPIPE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP)
-        .define(
-            ERRORS_TOLERANCE_CONFIG,
-            Type.STRING,
-            ERRORS_TOLERANCE_DEFAULT,
-            ErrorTolerance.VALIDATOR,
-            Importance.LOW,
-            ERRORS_TOLERANCE_DOC,
-            ERROR_GROUP,
-            0,
-            ConfigDef.Width.NONE,
-            ERRORS_TOLERANCE_DISPLAY)
-        .define(
-            ERRORS_LOG_ENABLE_CONFIG,
-            Type.BOOLEAN,
-            ERRORS_LOG_ENABLE_DEFAULT,
-            Importance.LOW,
-            ERRORS_LOG_ENABLE_DOC,
-            ERROR_GROUP,
-            1,
-            ConfigDef.Width.NONE,
-            ERRORS_LOG_ENABLE_DISPLAY)
-        .define(
-            ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_CONFIG,
-            Type.STRING,
-            ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_DEFAULT,
-            Importance.LOW,
-            ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_DOC,
-            ERROR_GROUP,
-            2,
-            ConfigDef.Width.NONE,
-            ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_DISPLAY)
-        .define(
-            ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG,
-            Type.BOOLEAN,
-            ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT,
-            Importance.LOW,
-            ENABLE_STREAMING_CLIENT_OPTIMIZATION_DOC,
-            CONNECTOR_CONFIG,
-            7,
-            ConfigDef.Width.NONE,
-            ENABLE_STREAMING_CLIENT_OPTIMIZATION_DISPLAY)
-        .define(
-            ENABLE_MDC_LOGGING_CONFIG,
-            Type.BOOLEAN,
-            ENABLE_MDC_LOGGING_DEFAULT,
-            Importance.LOW,
-            ENABLE_MDC_LOGGING_DOC,
-            CONNECTOR_CONFIG,
-            8,
-            ConfigDef.Width.NONE,
-            ENABLE_MDC_LOGGING_DISPLAY)
-        .define(
-            ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_CONFIG,
-            Type.BOOLEAN,
-            ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DEFAULT,
-            Importance.LOW,
-            ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DOC,
-            CONNECTOR_CONFIG,
-            9,
-            ConfigDef.Width.NONE,
-            ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_DISPLAY);
-  }
-
-  public static class TopicToTableValidator implements ConfigDef.Validator {
-    public TopicToTableValidator() {}
-
-    public void ensureValid(String name, Object value) {
-      String s = (String) value;
-      if (s != null && !s.isEmpty()) // this value is optional and can be empty
-      {
-        if (Utils.parseTopicToTableMap(s) == null) {
-          throw new ConfigException(
-              name, value, "Format: <topic-1>:<table-1>,<topic-2>:<table-2>,...");
-        }
-      }
-    }
-
-    public String toString() {
-      return "Topic to table map format : comma-separated tuples, e.g."
-          + " <topic-1>:<table-1>,<topic-2>:<table-2>,... ";
-    }
-  }
-
-  /* Validator to validate Kafka Provider values which says where kafka is hosted */
-  public static class KafkaProviderValidator implements ConfigDef.Validator {
-    public KafkaProviderValidator() {}
-
-    // This API is called by framework to ensure the validity when connector is started or when a
-    // validate REST API is called
-    @Override
-    public void ensureValid(String name, Object value) {
-      assert value instanceof String;
-      final String strValue = (String) value;
-      // The value can be null or empty.
-      try {
-        KafkaProvider kafkaProvider = KafkaProvider.of(strValue);
-      } catch (final IllegalArgumentException e) {
-        throw new ConfigException(PROVIDER_CONFIG, value, e.getMessage());
-      }
-    }
-
-    public String toString() {
-      return "Whether kafka is running on Confluent code, self hosted or other managed service."
-          + " Allowed values are:"
-          + String.join(",", KafkaProvider.PROVIDER_NAMES);
     }
   }
 
@@ -888,7 +447,9 @@ public class SnowflakeSinkConnectorConfig {
           }
         };
 
-    /** @return All valid enum values */
+    /**
+     * @return All valid enum values
+     */
     public static String[] names() {
       ErrorTolerance[] errorTolerances = values();
       String[] result = new String[errorTolerances.length];
@@ -925,45 +486,4 @@ public class SnowflakeSinkConnectorConfig {
           this.validator.ensureValid(name, value);
         }
       };
-
-  /**
-   * Class which validates key value pairs in the format <key-1>:<value-1>,<key-2>:<value-2>
-   *
-   * <p>It doesn't validate the type of values, only making sure the format is correct.
-   */
-  public static class CommaSeparatedKeyValueValidator implements ConfigDef.Validator {
-    public CommaSeparatedKeyValueValidator() {}
-
-    public void ensureValid(String name, Object value) {
-      String s = (String) value;
-      // Validate the comma-separated key-value pairs string
-      if (s != null && !s.isEmpty() && !isValidCommaSeparatedKeyValueString(s)) {
-        throw new ConfigException(name, value, "Format: <key-1>:<value-1>,<key-2>:<value-2>,...");
-      }
-    }
-
-    private boolean isValidCommaSeparatedKeyValueString(String input) {
-      // Split the input string by commas
-      String[] pairs = input.split(",");
-      for (String pair : pairs) {
-        // Trim the pair to remove leading and trailing whitespaces
-        pair = pair.trim();
-        // Split each pair by colon
-        String[] keyValue = pair.split(":");
-        // Check if the pair has exactly two elements after trimming
-        if (keyValue.length != 2) {
-          return false;
-        }
-        // Check if the key or value is empty after trimming
-        if (keyValue[0].trim().isEmpty() || keyValue[1].trim().isEmpty()) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    public String toString() {
-      return "Comma-separated key-value pairs format: <key-1>:<value-1>,<key-2>:<value-2>,...";
-    }
-  }
 }

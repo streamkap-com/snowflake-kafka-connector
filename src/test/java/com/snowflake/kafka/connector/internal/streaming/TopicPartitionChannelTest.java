@@ -4,8 +4,6 @@ import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ENABLE_
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_DEAD_LETTER_QUEUE_TOPIC_NAME_CONFIG;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ERRORS_TOLERANCE_CONFIG;
 import static com.snowflake.kafka.connector.internal.TestUtils.TEST_CONNECTOR_NAME;
-import static com.snowflake.kafka.connector.internal.TestUtils.createBigAvroRecords;
-import static com.snowflake.kafka.connector.internal.TestUtils.createNativeJsonSinkRecords;
 import static com.snowflake.kafka.connector.internal.streaming.StreamingUtils.MAX_GET_OFFSET_TOKEN_RETRIES;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -20,15 +18,17 @@ import com.codahale.metrics.MetricRegistry;
 import com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig;
 import com.snowflake.kafka.connector.dlq.InMemoryKafkaRecordErrorReporter;
 import com.snowflake.kafka.connector.dlq.KafkaRecordErrorReporter;
-import com.snowflake.kafka.connector.internal.BufferThreshold;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.TestUtils;
 import com.snowflake.kafka.connector.internal.metrics.MetricsJmxReporter;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.InsertErrorMapper;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.SchemaEvolutionService;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryChannelCreation;
 import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelemetryChannelStatus;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
 import com.snowflake.kafka.connector.records.RecordService;
+import com.snowflake.kafka.connector.records.RecordServiceFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
@@ -75,39 +75,38 @@ public class TopicPartitionChannelTest {
 
   @Mock private SnowflakeTelemetryService mockTelemetryService;
 
+  @Mock private SchemaEvolutionService schemaEvolutionService;
+
   private static final String TOPIC = "TEST";
 
   private static final int PARTITION = 0;
 
-  private static final String TEST_CHANNEL_NAME =
-      SnowflakeSinkServiceV2.partitionChannelKey(TOPIC, PARTITION);
+  private String testChannelName;
   private static final String TEST_TABLE_NAME = "TEST_TABLE";
 
   private TopicPartition topicPartition;
 
   private Map<String, String> sfConnectorConfig;
 
-  private BufferThreshold streamingBufferThreshold;
-
   private SFException SF_EXCEPTION = new SFException(ErrorCode.INVALID_CHANNEL, "INVALID_CHANNEL");
 
   private final boolean enableSchematization;
+  private final ChannelNameFormatVersion channelNameFormatVersion;
 
-  private final boolean useDoubleBuffer;
-
-  public TopicPartitionChannelTest(boolean enableSchematization, boolean useDoubleBuffer) {
+  public TopicPartitionChannelTest(
+      boolean enableSchematization, ChannelNameFormatVersion channelNameFormatVersion) {
     this.enableSchematization = enableSchematization;
-    this.useDoubleBuffer = useDoubleBuffer;
+    this.channelNameFormatVersion = channelNameFormatVersion;
   }
 
-  @Parameterized.Parameters(name = "enableSchematization: {0}, useDoubleBuffer: {1}")
+  @Parameterized.Parameters(name = "enableSchematization={0}, channelNameVersion={1}")
   public static Collection<Object[]> input() {
     return Arrays.asList(
         new Object[][] {
-          {true, true},
-          {true, false},
-          {false, true},
-          {false, false},
+          {true, ChannelNameFormatVersion.V1},
+          {false, ChannelNameFormatVersion.V1},
+          {true, ChannelNameFormatVersion.V2},
+          {false, ChannelNameFormatVersion.V2}
         });
   }
 
@@ -120,15 +119,18 @@ public class TopicPartitionChannelTest {
     mockSnowflakeConnectionService = Mockito.mock(SnowflakeConnectionService.class);
     mockTelemetryService = Mockito.mock(SnowflakeTelemetryService.class);
     Mockito.when(mockStreamingClient.isClosed()).thenReturn(false);
+    Mockito.when(mockStreamingClient.getName()).thenReturn("test_client");
     Mockito.when(mockStreamingClient.openChannel(ArgumentMatchers.any(OpenChannelRequest.class)))
         .thenReturn(mockStreamingChannel);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
     this.topicPartition = new TopicPartition(TOPIC, PARTITION);
     this.sfConnectorConfig = TestUtils.getConfig();
-    this.streamingBufferThreshold = new StreamingBufferThreshold(1, 10_000, 1);
     this.sfConnectorConfig.put(
         SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG,
         Boolean.toString(this.enableSchematization));
+    String connectorName =
+        channelNameFormatVersion == ChannelNameFormatVersion.V2 ? TEST_CONNECTOR_NAME : null;
+    testChannelName = SnowflakeSinkServiceV2.partitionChannelKey(connectorName, TOPIC, PARTITION);
   }
 
   @Test(expected = IllegalStateException.class)
@@ -137,14 +139,14 @@ public class TopicPartitionChannelTest {
     createTopicPartitionChannel(
         mockStreamingClient,
         topicPartition,
-        TEST_CHANNEL_NAME,
+        testChannelName,
         TEST_TABLE_NAME,
-        streamingBufferThreshold,
         sfConnectorConfig,
         mockKafkaRecordErrorReporter,
         mockSinkTaskContext,
         mockSnowflakeConnectionService,
-        mockTelemetryService);
+        mockTelemetryService,
+        this.schemaEvolutionService);
   }
 
   @Test
@@ -155,14 +157,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     Assert.assertEquals(-1L, topicPartitionChannel.fetchOffsetTokenWithRetry());
   }
@@ -176,14 +178,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     Assert.assertEquals(100L, topicPartitionChannel.fetchOffsetTokenWithRetry());
   }
@@ -206,14 +208,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     JsonConverter converter = new JsonConverter();
     HashMap<String, String> converterConfig = new HashMap<String, String>();
@@ -245,25 +247,25 @@ public class TopicPartitionChannelTest {
     CompletableFuture mockFuture = Mockito.mock(CompletableFuture.class);
 
     Mockito.when(mockStreamingChannel.close()).thenReturn(mockFuture);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     Mockito.when(mockFuture.get()).thenThrow(new InterruptedException("Interrupted Exception"));
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     topicPartitionChannel.closeChannel();
   }
@@ -275,24 +277,24 @@ public class TopicPartitionChannelTest {
     closeChannelFuture.completeExceptionally(SF_EXCEPTION);
 
     Mockito.when(mockStreamingChannel.close()).thenReturn(closeChannelFuture);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // when
     assertDoesNotThrow(topicPartitionChannel::closeChannel);
@@ -306,24 +308,24 @@ public class TopicPartitionChannelTest {
   public void closeChannel_withSFExceptionThrown_swallowsException() {
     // given
     Mockito.when(mockStreamingChannel.close()).thenThrow(SF_EXCEPTION);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // when
     assertDoesNotThrow(topicPartitionChannel::closeChannel);
@@ -342,24 +344,24 @@ public class TopicPartitionChannelTest {
     closeChannelFuture.completeExceptionally(cause);
 
     Mockito.when(mockStreamingChannel.close()).thenReturn(closeChannelFuture);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // when
     ExecutionException ex =
@@ -380,24 +382,24 @@ public class TopicPartitionChannelTest {
     closeChannelFuture.completeExceptionally(SF_EXCEPTION);
 
     Mockito.when(mockStreamingChannel.close()).thenReturn(closeChannelFuture);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // when
     assertDoesNotThrow(() -> topicPartitionChannel.closeChannelAsync().get());
@@ -411,24 +413,24 @@ public class TopicPartitionChannelTest {
   public void closeChannelAsync_withSFExceptionThrown_swallowsException() {
     // given
     Mockito.when(mockStreamingChannel.close()).thenThrow(SF_EXCEPTION);
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
 
     TopicPartitionChannel topicPartitionChannel =
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // when
     assertDoesNotThrow(() -> topicPartitionChannel.closeChannelAsync().get());
@@ -441,7 +443,7 @@ public class TopicPartitionChannelTest {
   @Test
   public void testStreamingChannelMigrationEnabledAndDisabled() {
 
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
     Mockito.when(
             mockSnowflakeConnectionService.migrateStreamingChannelOffsetToken(
                 anyString(), anyString(), Mockito.anyString()))
@@ -452,19 +454,19 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
-    Mockito.verify(mockSnowflakeConnectionService, Mockito.times(1))
+            null,
+            this.schemaEvolutionService);
+    Mockito.verify(mockSnowflakeConnectionService, Mockito.times(0))
         .migrateStreamingChannelOffsetToken(anyString(), anyString(), anyString());
 
     Map<String, String> customSfConfig = new HashMap<>(sfConnectorConfig);
@@ -474,19 +476,19 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             customSfConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
-    Mockito.verify(mockSnowflakeConnectionService, Mockito.times(2))
+            null,
+            this.schemaEvolutionService);
+    Mockito.verify(mockSnowflakeConnectionService, Mockito.times(1))
         .migrateStreamingChannelOffsetToken(anyString(), anyString(), anyString());
 
     customSfConfig.put(ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_CONFIG, "false");
@@ -497,18 +499,18 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             true,
-            streamingBufferThreshold,
             customSfConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             anotherMockForParamDisabled,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             mockTelemetryService,
             false,
-            null);
+            null,
+            this.schemaEvolutionService);
     Mockito.verify(anotherMockForParamDisabled, Mockito.times(0))
         .migrateStreamingChannelOffsetToken(anyString(), anyString(), anyString());
   }
@@ -516,29 +518,31 @@ public class TopicPartitionChannelTest {
   @Test
   public void testStreamingChannelMigration_InvalidResponse() {
 
-    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(TEST_CHANNEL_NAME);
+    Mockito.when(mockStreamingChannel.getFullyQualifiedName()).thenReturn(testChannelName);
     Mockito.when(
             mockSnowflakeConnectionService.migrateStreamingChannelOffsetToken(
                 anyString(), anyString(), Mockito.anyString()))
         .thenThrow(new RuntimeException("Exception migrating channel offset token"));
+    Map<String, String> customSfConfig = new HashMap<>(sfConnectorConfig);
+    customSfConfig.put(ENABLE_CHANNEL_OFFSET_TOKEN_MIGRATION_CONFIG, "true");
     try {
       // checking default
       TopicPartitionChannel topicPartitionChannel =
           createTopicPartitionChannel(
               mockStreamingClient,
               topicPartition,
-              TEST_CHANNEL_NAME,
+              testChannelName,
               TEST_TABLE_NAME,
               true,
-              streamingBufferThreshold,
-              sfConnectorConfig,
+              customSfConfig,
               mockKafkaRecordErrorReporter,
               mockSinkTaskContext,
               mockSnowflakeConnectionService,
-              new RecordService(),
+              RecordServiceFactory.createRecordService(false, false),
               mockTelemetryService,
               false,
-              null);
+              null,
+              this.schemaEvolutionService);
       Assert.fail("Should throw an exception:");
     } catch (Exception e) {
       Mockito.verify(mockSnowflakeConnectionService, Mockito.times(1))
@@ -556,14 +560,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     try {
       Assert.assertEquals(-1L, topicPartitionChannel.fetchOffsetTokenWithRetry());
@@ -591,14 +595,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     int expectedRetries = MAX_GET_OFFSET_TOKEN_RETRIES;
     Mockito.verify(mockStreamingClient, Mockito.times(2)).openChannel(ArgumentMatchers.any());
@@ -622,14 +626,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     try {
       topicPartitionChannel.fetchOffsetTokenWithRetry();
@@ -655,14 +659,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     try {
       Assert.assertEquals(-1L, topicPartitionChannel.fetchOffsetTokenWithRetry());
@@ -684,14 +688,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
 
     try {
       Assert.assertEquals(-1L, topicPartitionChannel.fetchOffsetTokenWithRetry());
@@ -733,14 +737,14 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             mockStreamingClient,
             topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
-            streamingBufferThreshold,
             sfConnectorConfig,
             mockKafkaRecordErrorReporter,
             mockSinkTaskContext,
             mockSnowflakeConnectionService,
-            mockTelemetryService);
+            mockTelemetryService,
+            this.schemaEvolutionService);
     expectedOpenChannelCount++;
     expectedGetOffsetCount++;
 
@@ -766,16 +770,9 @@ public class TopicPartitionChannelTest {
     expectedGetOffsetCount++;
 
     // verify mocks only tried ingesting once
-    if (useDoubleBuffer) {
-      Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedInsertRowsCount))
-          .insertRows(
-              ArgumentMatchers.any(Iterable.class),
-              ArgumentMatchers.any(String.class),
-              ArgumentMatchers.any(String.class));
-    } else {
-      Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedInsertRowsCount))
-          .insertRow(anyMap(), anyString());
-    }
+    Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedInsertRowsCount))
+        .insertRow(anyMap(), anyString());
+
     Mockito.verify(mockStreamingClient, Mockito.times(expectedOpenChannelCount))
         .openChannel(ArgumentMatchers.any());
     Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedGetOffsetCount))
@@ -791,16 +788,8 @@ public class TopicPartitionChannelTest {
     expectedGetOffsetCount++;
 
     // verify mocks ingested each record
-    if (useDoubleBuffer) {
-      Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedInsertRowsCount))
-          .insertRows(
-              ArgumentMatchers.any(Iterable.class),
-              ArgumentMatchers.any(String.class),
-              ArgumentMatchers.any(String.class));
-    } else {
-      Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(6))
-          .insertRow(anyMap(), anyString());
-    }
+    Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(6))
+        .insertRow(anyMap(), anyString());
     Mockito.verify(mockStreamingClient, Mockito.times(expectedOpenChannelCount))
         .openChannel(ArgumentMatchers.any());
     Mockito.verify(topicPartitionChannel.getChannel(), Mockito.times(expectedGetOffsetCount))
@@ -808,7 +797,7 @@ public class TopicPartitionChannelTest {
   }
 
   @Test
-  public void testInsertRowsWithSchemaEvolution() throws Exception {
+  public void testInsertRowsWithSchemaEvolution() {
     if (this.sfConnectorConfig
         .get(SnowflakeSinkConnectorConfig.ENABLE_SCHEMATIZATION_CONFIG)
         .equals("true")) {
@@ -842,10 +831,6 @@ public class TopicPartitionChannelTest {
           .when(conn)
           .appendColumnsToTable(ArgumentMatchers.any(), ArgumentMatchers.any());
 
-      long bufferFlushTimeSeconds = 5L;
-      StreamingBufferThreshold bufferThreshold =
-          new StreamingBufferThreshold(bufferFlushTimeSeconds, 1_000 /* < 1KB */, 10000000L);
-
       Map<String, String> sfConnectorConfigWithErrors = new HashMap<>(sfConnectorConfig);
       sfConnectorConfigWithErrors.put(
           ERRORS_TOLERANCE_CONFIG, SnowflakeSinkConnectorConfig.ErrorTolerance.ALL.toString());
@@ -857,167 +842,31 @@ public class TopicPartitionChannelTest {
           createTopicPartitionChannel(
               mockStreamingClient,
               topicPartition,
-              TEST_CHANNEL_NAME,
+              testChannelName,
               TEST_TABLE_NAME,
               this.enableSchematization,
-              bufferThreshold,
               sfConnectorConfigWithErrors,
               kafkaRecordErrorReporter,
               mockSinkTaskContext,
               conn,
-              new RecordService(),
+              RecordServiceFactory.createRecordService(false, false),
               mockTelemetryService,
               false,
-              null);
+              null,
+              this.schemaEvolutionService);
 
-      final int noOfRecords = 3;
+      final int noOfRecords = 2;
       List<SinkRecord> records =
-          TestUtils.createNativeJsonSinkRecords(0, noOfRecords, TOPIC, PARTITION);
+          TestUtils.createNativeJsonSinkRecords(1, noOfRecords, TOPIC, PARTITION);
 
       for (int idx = 0; idx < records.size(); idx++) {
         topicPartitionChannel.insertRecord(records.get(idx), idx == 0);
       }
 
-      // In an ideal world, put API is going to invoke this to check if flush time threshold has
-      // reached.
-      // We are mimicking that call.
-      // Will wait for 10 seconds.
-      Thread.sleep(bufferFlushTimeSeconds * 1000 + 10);
-
-      topicPartitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
-
       // Verify that the buffer is cleaned up and one record is in the DLQ
       Assert.assertTrue(topicPartitionChannel.isPartitionBufferEmpty());
       Assert.assertEquals(1, kafkaRecordErrorReporter.getReportedRecords().size());
     }
-  }
-
-  // --------------- TEST THRESHOLDS ---------------
-  @Test
-  public void testBufferBytesThreshold() throws Exception {
-    Mockito.when(mockStreamingChannel.getLatestCommittedOffsetToken())
-        .thenReturn(null)
-        .thenReturn("0")
-        .thenReturn("1");
-
-    Mockito.when(
-            mockStreamingChannel.insertRows(
-                ArgumentMatchers.any(Iterable.class),
-                ArgumentMatchers.any(String.class),
-                ArgumentMatchers.any(String.class)))
-        .thenReturn(new InsertValidationResponse());
-    Mockito.when(
-            mockStreamingChannel.insertRow(
-                ArgumentMatchers.any(Map.class), ArgumentMatchers.any(String.class)))
-        .thenReturn(new InsertValidationResponse());
-
-    final long bufferFlushTimeSeconds = 5L;
-    StreamingBufferThreshold bufferThreshold =
-        new StreamingBufferThreshold(bufferFlushTimeSeconds, 800 /* < 1KB */, 10000000L);
-
-    TopicPartitionChannel topicPartitionChannel =
-        createTopicPartitionChannel(
-            mockStreamingClient,
-            topicPartition,
-            TEST_CHANNEL_NAME,
-            TEST_TABLE_NAME,
-            bufferThreshold,
-            sfConnectorConfig,
-            mockKafkaRecordErrorReporter,
-            mockSinkTaskContext,
-            mockSnowflakeConnectionService,
-            mockTelemetryService);
-
-    // Sending 5 records will trigger a buffer bytes based threshold after 4 records have been
-    // added. Size of each record after serialization to Json is 260 Bytes
-    List<SinkRecord> records = createNativeJsonSinkRecords(0, 5, "test", 0);
-
-    for (int idx = 0; idx < records.size(); idx++) {
-      topicPartitionChannel.insertRecord(records.get(idx), idx == 0);
-    }
-
-    Assert.assertEquals(0L, topicPartitionChannel.fetchOffsetTokenWithRetry());
-
-    // In an ideal world, put API is going to invoke this to check if flush time threshold has
-    // reached.
-    // We are mimicking that call.
-    // Will wait for 10 seconds.
-    Thread.sleep(bufferFlushTimeSeconds * 1000 + 10);
-
-    topicPartitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
-
-    Assert.assertTrue(topicPartitionChannel.isPartitionBufferEmpty());
-    if (useDoubleBuffer) {
-      Mockito.verify(mockStreamingChannel, Mockito.times(2))
-          .insertRows(
-              ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(String.class));
-    } else {
-      Mockito.verify(mockStreamingChannel, Mockito.times(5)).insertRow(anyMap(), anyString());
-    }
-  }
-
-  @Test
-  public void testBigAvroBufferBytesThreshold() throws Exception {
-    Mockito.when(mockStreamingChannel.getLatestCommittedOffsetToken())
-        .thenReturn(null)
-        .thenReturn("1")
-        .thenReturn("2");
-
-    Mockito.when(
-            mockStreamingChannel.insertRows(
-                ArgumentMatchers.any(Iterable.class),
-                ArgumentMatchers.any(String.class),
-                ArgumentMatchers.any(String.class)))
-        .thenReturn(new InsertValidationResponse());
-    Mockito.when(
-            mockStreamingChannel.insertRow(
-                ArgumentMatchers.any(Map.class), ArgumentMatchers.any(String.class)))
-        .thenReturn(new InsertValidationResponse());
-
-    final long bufferFlushTimeSeconds = 5L;
-    StreamingBufferThreshold bufferThreshold =
-        new StreamingBufferThreshold(bufferFlushTimeSeconds, 10_000 /* < 10 KB */, 10000000L);
-
-    TopicPartitionChannel topicPartitionChannel =
-        createTopicPartitionChannel(
-            mockStreamingClient,
-            topicPartition,
-            TEST_CHANNEL_NAME,
-            TEST_TABLE_NAME,
-            bufferThreshold,
-            sfConnectorConfig,
-            mockKafkaRecordErrorReporter,
-            mockSinkTaskContext,
-            mockSnowflakeConnectionService,
-            mockTelemetryService);
-
-    // Sending 3 records will trigger a buffer bytes based threshold after 2 records have been
-    // added. Size of each record after serialization to Json is ~6 KBytes
-    List<SinkRecord> records = createBigAvroRecords(0, 3, "test", 0);
-
-    for (int idx = 0; idx < records.size(); idx++) {
-      topicPartitionChannel.insertRecord(records.get(idx), idx == 0);
-    }
-
-    Assert.assertEquals(1L, topicPartitionChannel.fetchOffsetTokenWithRetry());
-
-    // In an ideal world, put API is going to invoke this to check if flush time threshold has
-    // reached. We are mimicking that call. Will wait for 10 seconds.
-    Thread.sleep(bufferFlushTimeSeconds * 1000 + 10);
-
-    topicPartitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
-
-    Assert.assertTrue(topicPartitionChannel.isPartitionBufferEmpty());
-
-    if (useDoubleBuffer) {
-      Mockito.verify(mockStreamingChannel, Mockito.times(2))
-          .insertRows(
-              ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(String.class));
-    } else {
-      Mockito.verify(mockStreamingChannel, Mockito.times(3)).insertRow(anyMap(), anyString());
-    }
-
-    Assert.assertEquals(2L, topicPartitionChannel.fetchOffsetTokenWithRetry());
   }
 
   @Test
@@ -1047,18 +896,18 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             this.mockStreamingClient,
             this.topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             this.enableSchematization,
-            this.streamingBufferThreshold,
             this.sfConnectorConfig,
             this.mockKafkaRecordErrorReporter,
             this.mockSinkTaskContext,
             this.mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             this.mockTelemetryService,
             true,
-            metricsJmxReporter);
+            metricsJmxReporter,
+            this.schemaEvolutionService);
 
     // insert records
     List<SinkRecord> records =
@@ -1066,9 +915,6 @@ public class TopicPartitionChannelTest {
     for (int idx = 0; idx < records.size(); idx++) {
       topicPartitionChannel.insertRecord(records.get(idx), idx == 0);
     }
-
-    Thread.sleep(this.streamingBufferThreshold.getFlushTimeThresholdSeconds() + 1);
-    topicPartitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
 
     // verify metrics
     SnowflakeTelemetryChannelStatus resultStatus =
@@ -1123,18 +969,18 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             this.mockStreamingClient,
             this.topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             this.enableSchematization,
-            this.streamingBufferThreshold,
             this.sfConnectorConfig,
             this.mockKafkaRecordErrorReporter,
             this.mockSinkTaskContext,
             this.mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             this.mockTelemetryService,
             true,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // insert records
     List<SinkRecord> records =
@@ -1142,9 +988,6 @@ public class TopicPartitionChannelTest {
     for (int idx = 0; idx < records.size(); idx++) {
       topicPartitionChannel.insertRecord(records.get(idx), idx == 0);
     }
-
-    Thread.sleep(this.streamingBufferThreshold.getFlushTimeThresholdSeconds() + 1);
-    topicPartitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
 
     // verify no errors are thrown with invalid jmx reporter but enabled jmx monitoring
     SnowflakeTelemetryChannelStatus resultStatus =
@@ -1158,37 +1001,26 @@ public class TopicPartitionChannelTest {
   public TopicPartitionChannel createTopicPartitionChannel(
       SnowflakeStreamingIngestClient streamingIngestClient,
       TopicPartition topicPartition,
-      final String channelNameFormatV1,
+      final String channelNameFormat,
       final String tableName,
-      final BufferThreshold streamingBufferThreshold,
       final Map<String, String> sfConnectorConfig,
       KafkaRecordErrorReporter kafkaRecordErrorReporter,
       SinkTaskContext sinkTaskContext,
       SnowflakeConnectionService conn,
-      SnowflakeTelemetryService telemetryService) {
-    return useDoubleBuffer
-        ? new BufferedTopicPartitionChannel(
-            streamingIngestClient,
-            topicPartition,
-            channelNameFormatV1,
-            tableName,
-            streamingBufferThreshold,
-            sfConnectorConfig,
-            kafkaRecordErrorReporter,
-            sinkTaskContext,
-            conn,
-            telemetryService)
-        : new DirectTopicPartitionChannel(
-            streamingIngestClient,
-            topicPartition,
-            channelNameFormatV1,
-            tableName,
-            streamingBufferThreshold,
-            sfConnectorConfig,
-            kafkaRecordErrorReporter,
-            sinkTaskContext,
-            conn,
-            telemetryService);
+      SnowflakeTelemetryService telemetryService,
+      SchemaEvolutionService schemaEvolutionService) {
+    return new DirectTopicPartitionChannel(
+        streamingIngestClient,
+        topicPartition,
+        channelNameFormat,
+        tableName,
+        sfConnectorConfig,
+        kafkaRecordErrorReporter,
+        sinkTaskContext,
+        conn,
+        telemetryService,
+        this.schemaEvolutionService,
+        new InsertErrorMapper());
   }
 
   public TopicPartitionChannel createTopicPartitionChannel(
@@ -1197,7 +1029,6 @@ public class TopicPartitionChannelTest {
       final String channelNameFormatV1,
       final String tableName,
       boolean hasSchemaEvolutionPermission,
-      final BufferThreshold streamingBufferThreshold,
       final Map<String, String> sfConnectorConfig,
       KafkaRecordErrorReporter kafkaRecordErrorReporter,
       SinkTaskContext sinkTaskContext,
@@ -1205,38 +1036,24 @@ public class TopicPartitionChannelTest {
       RecordService recordService,
       SnowflakeTelemetryService telemetryService,
       boolean enableCustomJMXMonitoring,
-      MetricsJmxReporter metricsJmxReporter) {
-    return useDoubleBuffer
-        ? new BufferedTopicPartitionChannel(
-            streamingIngestClient,
-            topicPartition,
-            channelNameFormatV1,
-            tableName,
-            hasSchemaEvolutionPermission,
-            streamingBufferThreshold,
-            sfConnectorConfig,
-            kafkaRecordErrorReporter,
-            sinkTaskContext,
-            conn,
-            recordService,
-            telemetryService,
-            enableCustomJMXMonitoring,
-            metricsJmxReporter)
-        : new DirectTopicPartitionChannel(
-            streamingIngestClient,
-            topicPartition,
-            channelNameFormatV1,
-            tableName,
-            hasSchemaEvolutionPermission,
-            streamingBufferThreshold,
-            sfConnectorConfig,
-            kafkaRecordErrorReporter,
-            sinkTaskContext,
-            conn,
-            recordService,
-            telemetryService,
-            enableCustomJMXMonitoring,
-            metricsJmxReporter);
+      MetricsJmxReporter metricsJmxReporter,
+      SchemaEvolutionService schemaEvolutionService) {
+    return new DirectTopicPartitionChannel(
+        streamingIngestClient,
+        topicPartition,
+        channelNameFormatV1,
+        tableName,
+        hasSchemaEvolutionPermission,
+        sfConnectorConfig,
+        kafkaRecordErrorReporter,
+        sinkTaskContext,
+        conn,
+        recordService,
+        telemetryService,
+        enableCustomJMXMonitoring,
+        metricsJmxReporter,
+        this.schemaEvolutionService,
+        new InsertErrorMapper());
   }
 
   @Test
@@ -1244,17 +1061,18 @@ public class TopicPartitionChannelTest {
     Assert.assertTrue(StreamingUtils.offsetTokenVerificationFunction.verify("1", "2", "4", 2));
     Assert.assertTrue(StreamingUtils.offsetTokenVerificationFunction.verify("1", "2", null, 1));
     Assert.assertTrue(StreamingUtils.offsetTokenVerificationFunction.verify(null, null, null, 0));
-    Assert.assertFalse(StreamingUtils.offsetTokenVerificationFunction.verify("1", "3", "4", 3));
+    Assert.assertTrue(StreamingUtils.offsetTokenVerificationFunction.verify("1", "3", "4", 3));
     Assert.assertFalse(StreamingUtils.offsetTokenVerificationFunction.verify("2", "1", "4", 3));
   }
 
   @Test
   public void assignANewChannelAfterTheSetupIsFullyDone() throws Exception {
     // given
+    String noOffset = "-1";
 
     SnowflakeStreamingIngestChannel channel1 = Mockito.mock(SnowflakeStreamingIngestChannel.class);
     Mockito.when(channel1.getLatestCommittedOffsetToken())
-        .thenReturn("0")
+        .thenReturn(noOffset)
         .thenThrow(new SFException(ErrorCode.CHANNEL_STATUS_INVALID));
 
     Mockito.when(channel1.insertRow(anyMap(), anyString()))
@@ -1277,18 +1095,18 @@ public class TopicPartitionChannelTest {
         createTopicPartitionChannel(
             this.mockStreamingClient,
             this.topicPartition,
-            TEST_CHANNEL_NAME,
+            testChannelName,
             TEST_TABLE_NAME,
             this.enableSchematization,
-            this.streamingBufferThreshold,
             this.sfConnectorConfig,
             this.mockKafkaRecordErrorReporter,
             this.mockSinkTaskContext,
             this.mockSnowflakeConnectionService,
-            new RecordService(),
+            RecordServiceFactory.createRecordService(false, false),
             this.mockTelemetryService,
             true,
-            null);
+            null,
+            this.schemaEvolutionService);
 
     // expect
     Assert.assertThrows(
@@ -1301,14 +1119,51 @@ public class TopicPartitionChannelTest {
     Assert.assertThrows(SFException.class, () -> insertAndFlush(topicPartitionChannel, records));
   }
 
-  private void insertAndFlush(TopicPartitionChannel channel, List<SinkRecord> records)
-      throws InterruptedException {
+  private void insertAndFlush(TopicPartitionChannel channel, List<SinkRecord> records) {
     for (int idx = 0; idx < records.size(); idx++) {
       channel.insertRecord(records.get(idx), idx == 0);
     }
+  }
 
-    // expect
-    Thread.sleep(this.streamingBufferThreshold.getFlushTimeThresholdSeconds() + 1);
-    channel.insertBufferedRecordsIfFlushTimeThresholdReached();
+  @Test
+  public void assignANewChannel_whenNoOffsetIsPresentInSnowflake() {
+    // given
+    String noOffset = "-1";
+
+    SnowflakeStreamingIngestChannel originalChannel =
+        Mockito.mock(SnowflakeStreamingIngestChannel.class);
+    Mockito.when(originalChannel.getLatestCommittedOffsetToken())
+        .thenReturn(noOffset)
+        .thenThrow(new SFException(ErrorCode.CHANNEL_STATUS_INVALID));
+
+    SnowflakeStreamingIngestChannel reopenedChannel =
+        Mockito.mock(SnowflakeStreamingIngestChannel.class);
+    Mockito.when(reopenedChannel.getLatestCommittedOffsetToken()).thenReturn(noOffset);
+
+    Mockito.when(mockStreamingClient.openChannel(any(OpenChannelRequest.class)))
+        .thenReturn(originalChannel, reopenedChannel);
+
+    TopicPartitionChannel topicPartitionChannel =
+        createTopicPartitionChannel(
+            this.mockStreamingClient,
+            this.topicPartition,
+            testChannelName,
+            TEST_TABLE_NAME,
+            this.enableSchematization,
+            this.sfConnectorConfig,
+            this.mockKafkaRecordErrorReporter,
+            this.mockSinkTaskContext,
+            this.mockSnowflakeConnectionService,
+            RecordServiceFactory.createRecordService(false, false),
+            this.mockTelemetryService,
+            true,
+            null,
+            this.schemaEvolutionService);
+
+    // when
+    topicPartitionChannel.getOffsetSafeToCommitToKafka();
+
+    // then
+    Assert.assertEquals(reopenedChannel, topicPartitionChannel.getChannel());
   }
 }

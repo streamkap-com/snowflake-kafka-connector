@@ -1,12 +1,9 @@
 package com.snowflake.kafka.connector.internal.streaming;
 
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_SIZE_BYTES_DEFAULT;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWFLAKE_ROLE;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL_DEFAULT;
-import static com.snowflake.kafka.connector.internal.streaming.StreamingUtils.STREAMING_BUFFER_COUNT_RECORDS_DEFAULT;
-import static com.snowflake.kafka.connector.internal.streaming.StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_DEFAULT_SEC;
 import static com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel.NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE;
 
 import com.codahale.metrics.MetricRegistry;
@@ -17,14 +14,23 @@ import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.dlq.KafkaRecordErrorReporter;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
+import com.snowflake.kafka.connector.internal.SnowflakeConnectionServiceFactory;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import com.snowflake.kafka.connector.internal.SnowflakeSinkService;
 import com.snowflake.kafka.connector.internal.metrics.MetricsJmxReporter;
-import com.snowflake.kafka.connector.internal.parameters.InternalBufferParameters;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.InsertErrorMapper;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.SchemaEvolutionService;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.iceberg.IcebergSchemaEvolutionService;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.snowflake.SnowflakeSchemaEvolutionService;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.snowflake.SnowflakeTableSchemaResolver;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.snowflake.StreamkapSnowflakeColumnTypeMapper;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
 import com.snowflake.kafka.connector.records.RecordService;
+import com.snowflake.kafka.connector.records.RecordServiceFactory;
 import com.snowflake.kafka.connector.records.SnowflakeMetadataConfig;
+import com.snowflake.kafka.connector.streaming.iceberg.IcebergInitService;
+import com.snowflake.kafka.connector.streaming.iceberg.IcebergTableSchemaValidator;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,21 +62,17 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   private static final KCLogger LOGGER = new KCLogger(SnowflakeSinkServiceV2.class.getName());
 
-  // Assume next three values are a threshold after which we will call insertRows API
-  // Set in config (Time based flush) in seconds
-  private long flushTimeSeconds;
-  // Set in config (buffer size based flush) in bytes
-  private long fileSizeBytes;
-
-  // Set in config (Threshold before we call insertRows API) corresponds to # of
-  // records in kafka
-  private long recordNum;
-
   // Used to connect to Snowflake, could be null during testing
-  private final SnowflakeConnectionService conn;
+  private volatile SnowflakeConnectionService conn;
 
   private final RecordService recordService;
   private final SnowflakeTelemetryService telemetryService;
+
+  private final IcebergTableSchemaValidator icebergTableSchemaValidator;
+  private final IcebergInitService icebergInitService;
+
+  private SchemaEvolutionService schemaEvolutionService;
+
   private Map<String, String> topicToTableMap;
 
   // Behavior to be set at the start of connector start. (For tombstone records)
@@ -91,8 +93,10 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   private SinkTaskContext sinkTaskContext;
 
   // ------ Streaming Ingest ------ //
-  // needs url, username. p8 key, role name
-  private SnowflakeStreamingIngestClient streamingIngestClient;
+
+  // If client optimization is false, this field must be initialized with a dedicated client.
+  // Otherwise, client lifecycle is managed by the provider and this field must be null.
+  private SnowflakeStreamingIngestClient dedicatedStreamingIngestClient;
 
   // Config set in JSON
   private final Map<String, String> connectorConfig;
@@ -102,8 +106,10 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   private final boolean closeChannelsInParallel;
 
+  private final boolean enableChannelNameV2Usage;
+
   /**
-   * Key is formulated in {@link #partitionChannelKey(String, int)} }
+   * Key is formulated in {@link #partitionChannelKey(String, String, int)}
    *
    * <p>value is the Streaming Ingest Channel implementation (Wrapped around TopicPartitionChannel)
    */
@@ -116,17 +122,47 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   private final Set<String> channelsVisitedPerBatch = new HashSet<>();
 
   public SnowflakeSinkServiceV2(
+      SnowflakeConnectionService conn,
+      Map<String, String> connectorConfig,
+      KafkaRecordErrorReporter recordErrorReporter,
+      SinkTaskContext sinkTaskContext,
+      boolean enableCustomJMXMonitoring,
+      Map<String, String> topicToTableMap,
+      SchemaEvolutionService schemaEvolutionService) {
+    this(conn, connectorConfig);
+    this.kafkaRecordErrorReporter = recordErrorReporter;
+    this.sinkTaskContext = sinkTaskContext;
+    this.enableCustomJMXMonitoring = enableCustomJMXMonitoring;
+    this.topicToTableMap = topicToTableMap;
+    this.schemaEvolutionService = schemaEvolutionService;
+  }
+
+  @Deprecated
+  public SnowflakeSinkServiceV2(
       SnowflakeConnectionService conn, Map<String, String> connectorConfig) {
     if (conn == null || conn.isClosed()) {
       throw SnowflakeErrors.ERROR_5010.getException();
     }
 
-    this.fileSizeBytes = StreamingUtils.STREAMING_BUFFER_BYTES_DEFAULT;
-    this.recordNum = StreamingUtils.STREAMING_BUFFER_COUNT_RECORDS_DEFAULT;
-    this.flushTimeSeconds = StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_DEFAULT_SEC;
     this.conn = conn;
     this.telemetryService = conn.getTelemetryClient();
-    this.recordService = new RecordService();
+    boolean schematizationEnabled = Utils.isSchematizationEnabled(connectorConfig);
+    this.recordService =
+        RecordServiceFactory.createRecordService(
+            Utils.isIcebergEnabled(connectorConfig), schematizationEnabled);
+    this.icebergTableSchemaValidator = new IcebergTableSchemaValidator(conn);
+    this.icebergInitService = new IcebergInitService(conn);
+
+    // ENG-1450
+    StreamkapSnowflakeColumnTypeMapper streamkapMapper = new StreamkapSnowflakeColumnTypeMapper();
+    streamkapMapper.setStreamkapLegacyMappingConfig(connectorConfig);
+    // ENG-1450 END
+
+    this.schemaEvolutionService =
+        Utils.isIcebergEnabled(connectorConfig)
+            ? new IcebergSchemaEvolutionService(conn)
+            : new SnowflakeSchemaEvolutionService(conn, new SnowflakeTableSchemaResolver(streamkapMapper));
+
     this.topicToTableMap = new HashMap<>();
 
     // Setting the default value in constructor
@@ -135,8 +171,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
     this.connectorConfig = connectorConfig;
 
-    this.enableSchematization =
-        this.recordService.setAndGetEnableSchematizationFromConfig(this.connectorConfig);
+    this.enableSchematization = schematizationEnabled;
     this.autoSchematization =
         this.recordService.setAndGetAutoSchematizationFromConfig(this.connectorConfig);
 
@@ -145,9 +180,27 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
             .map(Boolean::parseBoolean)
             .orElse(SNOWPIPE_STREAMING_CLOSE_CHANNELS_IN_PARALLEL_DEFAULT);
 
-    this.streamingIngestClient =
-        StreamingClientProvider.getStreamingClientProviderInstance()
-            .getClient(this.connectorConfig);
+    this.enableChannelNameV2Usage =
+        Optional.ofNullable(
+                connectorConfig.get(
+                    SnowflakeSinkConnectorConfig
+                        .SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG))
+            .map(Boolean::parseBoolean)
+            .orElse(
+                SnowflakeSinkConnectorConfig
+                    .SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_DEFAULT);
+
+    boolean enableStreamingClientOptimization =
+        Boolean.parseBoolean(
+            connectorConfig.getOrDefault(
+                SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG,
+                Boolean.toString(ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT)));
+    if (!enableStreamingClientOptimization) {
+      // When optimization is disabled, service must create and manage its own client
+      this.dedicatedStreamingIngestClient =
+          StreamingClientProvider.getStreamingClientProviderInstance()
+              .getClient(this.connectorConfig);
+    }
 
     this.partitionsToChannel = new HashMap<>();
 
@@ -159,53 +212,6 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
             ? "default_connector"
             : this.conn.getConnectorName();
     this.metricsJmxReporter = new MetricsJmxReporter(new MetricRegistry(), connectorName);
-  }
-
-  @VisibleForTesting
-  public SnowflakeSinkServiceV2(
-      long flushTimeSeconds,
-      long fileSizeBytes,
-      long recordNum,
-      SnowflakeConnectionService conn,
-      RecordService recordService,
-      SnowflakeTelemetryService telemetryService,
-      Map<String, String> topicToTableMap,
-      SnowflakeSinkConnectorConfig.BehaviorOnNullValues behaviorOnNullValues,
-      boolean enableCustomJMXMonitoring,
-      KafkaRecordErrorReporter kafkaRecordErrorReporter,
-      SinkTaskContext sinkTaskContext,
-      SnowflakeStreamingIngestClient streamingIngestClient,
-      Map<String, String> connectorConfig,
-      boolean enableSchematization,
-      boolean closeChannelsInParallel,
-      Map<String, TopicPartitionChannel> partitionsToChannel) {
-    this.flushTimeSeconds = flushTimeSeconds;
-    this.fileSizeBytes = fileSizeBytes;
-    this.recordNum = recordNum;
-    this.conn = conn;
-    this.recordService = recordService;
-    this.telemetryService = telemetryService;
-    this.topicToTableMap = topicToTableMap;
-    this.behaviorOnNullValues = behaviorOnNullValues;
-    this.enableCustomJMXMonitoring = enableCustomJMXMonitoring;
-    this.kafkaRecordErrorReporter = kafkaRecordErrorReporter;
-    this.sinkTaskContext = sinkTaskContext;
-    this.streamingIngestClient = streamingIngestClient;
-    this.connectorConfig = connectorConfig;
-    this.streamingIngestClient =
-        StreamingClientProvider.getStreamingClientProviderInstance()
-            .getClient(this.connectorConfig);
-    this.enableSchematization = enableSchematization;
-    this.closeChannelsInParallel = closeChannelsInParallel;
-    this.partitionsToChannel = partitionsToChannel;
-
-    this.tableName2SchemaEvolutionPermission = new HashMap<>();
-    if (this.topicToTableMap != null) {
-      this.topicToTableMap.forEach(
-          (topic, tableName) -> {
-            populateSchemaEvolutionPermissions(tableName);
-          });
-    }
   }
 
   /**
@@ -220,7 +226,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   @Override
   public void startPartition(String tableName, TopicPartition topicPartition) {
     // the table should be present before opening a channel so let's do a table existence check here
-    createTableIfNotExists(tableName);
+    tableActionsOnStartPartition(tableName);
 
     // Create channel for the given partition
     createStreamingChannelForTopicPartition(
@@ -237,14 +243,32 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   @Override
   public void startPartitions(
       Collection<TopicPartition> partitions, Map<String, String> topic2Table) {
+    partitions.stream()
+        .map(TopicPartition::topic)
+        .distinct()
+        .forEach(topic -> perTopicActionsOnStartPartitions(topic, topic2Table));
     partitions.forEach(
         tp -> {
           String tableName = Utils.tableName(tp.topic(), topic2Table);
-          createTableIfNotExists(tableName);
-
           createStreamingChannelForTopicPartition(
               tableName, tp, tableName2SchemaEvolutionPermission.get(tableName));
         });
+  }
+
+  private void perTopicActionsOnStartPartitions(String topic, Map<String, String> topic2Table) {
+    String tableName = Utils.tableName(topic, topic2Table);
+    tableActionsOnStartPartition(tableName);
+  }
+
+  private void tableActionsOnStartPartition(String tableName) {
+    if (Utils.isIcebergEnabled(connectorConfig)) {
+      icebergTableSchemaValidator.validateTable(
+          tableName, Utils.role(connectorConfig), enableSchematization);
+      icebergInitService.initializeIcebergTableProperties(tableName);
+      populateSchemaEvolutionPermissions(tableName);
+    } else {
+      createTableIfNotExists(tableName);
+    }
   }
 
   /**
@@ -272,37 +296,28 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
       boolean hasSchemaEvolutionPermission,
       String partitionChannelKey) {
 
-    return InternalBufferParameters.isSingleBufferEnabled(connectorConfig)
-        ? new DirectTopicPartitionChannel(
-            this.streamingIngestClient,
-            topicPartition,
-            partitionChannelKey, // Streaming channel name
-            tableName,
-            hasSchemaEvolutionPermission,
-            new StreamingBufferThreshold(this.flushTimeSeconds, this.fileSizeBytes, this.recordNum),
-            this.connectorConfig,
-            this.kafkaRecordErrorReporter,
-            this.sinkTaskContext,
-            this.conn,
-            this.recordService,
-            this.conn.getTelemetryClient(),
-            this.enableCustomJMXMonitoring,
-            this.metricsJmxReporter)
-        : new BufferedTopicPartitionChannel(
-            this.streamingIngestClient,
-            topicPartition,
-            partitionChannelKey, // Streaming channel name
-            tableName,
-            hasSchemaEvolutionPermission,
-            new StreamingBufferThreshold(this.flushTimeSeconds, this.fileSizeBytes, this.recordNum),
-            this.connectorConfig,
-            this.kafkaRecordErrorReporter,
-            this.sinkTaskContext,
-            this.conn,
-            this.recordService,
-            this.conn.getTelemetryClient(),
-            this.enableCustomJMXMonitoring,
-            this.metricsJmxReporter);
+    SnowflakeStreamingIngestClient client =
+        dedicatedStreamingIngestClient != null
+            ? dedicatedStreamingIngestClient
+            : StreamingClientProvider.getStreamingClientProviderInstance()
+                .getClient(this.connectorConfig);
+
+    return new DirectTopicPartitionChannel(
+        client,
+        topicPartition,
+        partitionChannelKey, // Streaming channel name
+        tableName,
+        hasSchemaEvolutionPermission,
+        this.connectorConfig,
+        this.kafkaRecordErrorReporter,
+        this.sinkTaskContext,
+        this.conn,
+        this.recordService,
+        this.conn.getTelemetryClient(),
+        this.enableCustomJMXMonitoring,
+        this.metricsJmxReporter,
+        this.schemaEvolutionService,
+        new InsertErrorMapper());
   }
 
   /**
@@ -329,12 +344,6 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
       // threshold.
       insert(record);
     }
-
-    // check all partitions to see if they need to be flushed based on time
-    for (TopicPartitionChannel partitionChannel : partitionsToChannel.values()) {
-      // Time based flushing
-      partitionChannel.insertBufferedRecordsIfFlushTimeThresholdReached();
-    }
   }
 
   /**
@@ -353,6 +362,11 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
           "Topic: {} Partition: {} hasn't been initialized by OPEN function",
           record.topic(),
           record.kafkaPartition());
+
+      // Check connection validity and recreate if needed before starting partition
+      // Needed to handle failover scenario
+      recreateInvalidConnection();
+
       startPartition(
           Utils.tableName(record.topic(), this.topicToTableMap),
           new TopicPartition(record.topic(), record.kafkaPartition()));
@@ -369,7 +383,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
         partitionChannelKey(topicPartition.topic(), topicPartition.partition());
     if (partitionsToChannel.containsKey(partitionChannelKey)) {
       long offset = partitionsToChannel.get(partitionChannelKey).getOffsetSafeToCommitToKafka();
-      partitionsToChannel.get(partitionChannelKey).setLatestConsumerOffset(offset);
+      partitionsToChannel.get(partitionChannelKey).setLatestConsumerGroupOffset(offset);
 
       return offset;
     } else {
@@ -401,8 +415,26 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
     partitionsToChannel.clear();
 
-    StreamingClientProvider.getStreamingClientProviderInstance()
-        .closeClient(this.connectorConfig, this.streamingIngestClient);
+    if (dedicatedStreamingIngestClient != null) {
+      String clientName = dedicatedStreamingIngestClient.getName();
+      try {
+        dedicatedStreamingIngestClient.close();
+        LOGGER.info("Successfully closed streaming ingest client: {}", clientName);
+      } catch (Exception e) {
+        LOGGER.warn(
+            "Could not close streaming ingest client: {}, reason: {}", clientName, e.getMessage());
+      }
+    } else {
+      // Close via provider to remove it from the shared cache.
+      // This will break other SinkServices that may be using the client, but we are
+      // choosing to keep this legacy behavior to avoid possible memory leaks.
+      // Namely, SinkTask start() method calls closeAll() to flush any previous task.
+      SnowflakeStreamingIngestClient client =
+          StreamingClientProvider.getStreamingClientProviderInstance()
+              .getClient(this.connectorConfig);
+      StreamingClientProvider.getStreamingClientProviderInstance()
+          .closeClient(this.connectorConfig, client);
+    }
   }
 
   private void closeAllSequentially() {
@@ -470,9 +502,9 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
           }
           LOGGER.info(
               "Closing partitionChannel:{}, partition:{}, topic:{}",
-              topicPartitionChannel == null ? null : topicPartitionChannel.getChannelNameFormatV1(),
-              topicPartition.topic(),
-              topicPartition.partition());
+              topicPartitionChannel == null ? null : topicPartitionChannel.getChannelName(),
+              topicPartition.partition(),
+              topicPartition.topic());
           partitionsToChannel.remove(partitionChannelKey);
         });
   }
@@ -491,9 +523,9 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
     LOGGER.info(
         "Closing partitionChannel:{}, partition:{}, topic:{}",
-        topicPartitionChannel == null ? null : topicPartitionChannel.getChannelNameFormatV1(),
-        topicPartition.topic(),
-        topicPartition.partition());
+        topicPartitionChannel == null ? null : topicPartitionChannel.getChannelName(),
+        topicPartition.partition(),
+        topicPartition.topic());
 
     // It's possible that some partitions can be unassigned before their respective channels are
     // even created.
@@ -506,22 +538,15 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   @Override
   public void stop() {
-    final boolean isOptimizationEnabled =
-        Boolean.parseBoolean(
-            connectorConfig.getOrDefault(
-                SnowflakeSinkConnectorConfig.ENABLE_STREAMING_CLIENT_OPTIMIZATION_CONFIG,
-                Boolean.toString(ENABLE_STREAMING_CLIENT_OPTIMIZATION_DEFAULT)));
-    // when optimization is enabled single streamingIngestClient instance may be used by many
-    // SinkService instances
-    // stopping the client may cause unexpected behaviour
-    if (!isOptimizationEnabled) {
+    if (dedicatedStreamingIngestClient != null) {
       try {
-        StreamingClientProvider.getStreamingClientProviderInstance()
-            .closeClient(connectorConfig, this.streamingIngestClient);
+        String clientName = dedicatedStreamingIngestClient.getName();
+        dedicatedStreamingIngestClient.close();
+        LOGGER.info("Successfully closed streaming ingest client: {}", clientName);
       } catch (Exception e) {
         LOGGER.warn(
             "Could not close streaming ingest client {}. Reason: {}",
-            streamingIngestClient.getName(),
+            dedicatedStreamingIngestClient.getName(),
             e.getMessage());
       }
     }
@@ -535,13 +560,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   @Override
   public void setRecordNumber(long num) {
-    if (num < 0) {
-      LOGGER.error("number of record in each file is {}, it is negative, reset to 0", num);
-      this.recordNum = STREAMING_BUFFER_COUNT_RECORDS_DEFAULT;
-    } else {
-      this.recordNum = num;
-      LOGGER.info("Set number of records for buffer threshold to {}", num);
-    }
+    // TODO - remove from this class
   }
 
   /**
@@ -552,17 +571,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
    */
   @Override
   public void setFileSize(long size) {
-    if (size < SnowflakeSinkConnectorConfig.BUFFER_SIZE_BYTES_MIN) {
-      LOGGER.error(
-          "Buffer size is {} bytes, it is smaller than the minimum buffer "
-              + "size {} bytes, reset to the default buffer size",
-          size,
-          BUFFER_SIZE_BYTES_DEFAULT);
-      this.fileSizeBytes = BUFFER_SIZE_BYTES_DEFAULT;
-    } else {
-      this.fileSizeBytes = size;
-      LOGGER.info("set buffer size limitation to {} bytes", size);
-    }
+    // TODO - remove from this class
   }
 
   @Override
@@ -572,41 +581,12 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   @Override
   public void setFlushTime(long time) {
-    if (time < StreamingUtils.STREAMING_BUFFER_FLUSH_TIME_MINIMUM_SEC) {
-      LOGGER.error(
-          "flush time is {} seconds, it is smaller than the minimum "
-              + "flush time {} seconds, reset to the default flush time",
-          time,
-          STREAMING_BUFFER_FLUSH_TIME_DEFAULT_SEC);
-      this.flushTimeSeconds = STREAMING_BUFFER_FLUSH_TIME_DEFAULT_SEC;
-    } else {
-      this.flushTimeSeconds = time;
-      LOGGER.info("set flush time to {} seconds", time);
-    }
+    // TODO - remove from this class
   }
 
   @Override
   public void setMetadataConfig(SnowflakeMetadataConfig configMap) {
     this.recordService.setMetadataConfig(configMap);
-  }
-
-  @Override
-  public long getRecordNumber() {
-    return this.recordNum;
-  }
-
-  @Override
-  public long getFlushTime() {
-    return this.flushTimeSeconds;
-  }
-
-  /**
-   * This is more of size in bytes of buffered records. This necessarily doesnt translates to files
-   * created by Streaming Ingest since they are compressed. So there is no 1:1 mapping.
-   */
-  @Override
-  public long getFileSize() {
-    return this.fileSizeBytes;
   }
 
   @Override
@@ -649,27 +629,51 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   }
 
   /**
-   * Gets a unique identifier consisting of connector name, topic name and partition number.
+   * Gets an unique identifier consisting of topic name and partition number. If v2 usage is
+   * enabled, connector name is also included as a prefix.
    *
    * @param topic topic name
    * @param partition partition number
-   * @return combinartion of topic and partition
+   * @return combination of topic and partition, or connector name, topic and partition if v2 usage
+   *     is enabled
+   */
+  private String partitionChannelKey(String topic, int partition) {
+    String connectorName = enableChannelNameV2Usage ? conn.getConnectorName() : null;
+    return partitionChannelKey(connectorName, topic, partition);
+  }
+
+  /**
+   * Gets a unique identifier consisting of connector name, topic name and partition number.
+   *
+   * @param connectorName connector name (if null, not included in the key)
+   * @param topic topic name
+   * @param partition partition number
+   * @return combination of topic and partition, or connector name, topic and partition if v2 usage
+   *     is enabled
    */
   @VisibleForTesting
-  public static String partitionChannelKey(String topic, int partition) {
-    return topic + "_" + partition;
+  public static String partitionChannelKey(String connectorName, String topic, int partition) {
+    final String channelNameV1 = topic + "_" + partition;
+    return connectorName != null
+        ? TopicPartitionChannel.generateChannelNameFormatV2(channelNameV1, connectorName)
+        : channelNameV1;
   }
 
   /* Used for testing */
   @VisibleForTesting
   public SnowflakeStreamingIngestClient getStreamingIngestClient() {
-    return this.streamingIngestClient;
+    if (dedicatedStreamingIngestClient != null) {
+      return dedicatedStreamingIngestClient;
+    }
+    return StreamingClientProvider.getStreamingClientProviderInstance()
+        .getClient(this.connectorConfig);
   }
 
   /**
    * Used for testing Only
    *
-   * @param topicPartitionChannelKey look {@link #partitionChannelKey(String, int)} for key format
+   * @param topicPartitionChannelKey look {@link #partitionChannelKey(String, String, int)} for key
+   *     format
    * @return TopicPartitionChannel if present in partitionsToChannel Map else null
    */
   @VisibleForTesting
@@ -725,6 +729,32 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
             tableName);
         tableName2SchemaEvolutionPermission.put(tableName, false);
       }
+    }
+  }
+
+  private void recreateInvalidConnection() {
+    try {
+      // Check if connection is null, closed, or invalid
+      boolean shouldRecreate = false;
+      if (conn == null || conn.isClosed()) {
+        shouldRecreate = true;
+      } else if (!conn.isValid(5)) {
+        shouldRecreate = true;
+        try {
+          conn.close();
+        } catch (Exception e) {
+          LOGGER.warn("Could not close the old connection before opening the new one.", e);
+        }
+      }
+      if (shouldRecreate) {
+        LOGGER.warn("Connection is invalid, attempting to recreate");
+        this.conn =
+            SnowflakeConnectionServiceFactory.builder().setProperties(connectorConfig).build();
+
+        LOGGER.info("Successfully recreated Snowflake connection");
+      }
+    } catch (Exception e) {
+      LOGGER.error("Failed to recreate connection: {}", e.getMessage());
     }
   }
 }

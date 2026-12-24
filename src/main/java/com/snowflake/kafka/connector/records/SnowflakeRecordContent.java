@@ -1,8 +1,8 @@
 package com.snowflake.kafka.connector.records;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.connect.data.Schema;
 
 public class SnowflakeRecordContent {
@@ -98,12 +98,16 @@ public class SnowflakeRecordContent {
     this.schemaID = schemaID;
   }
 
-  /** @return true is record is broken */
+  /**
+   * @return true is record is broken
+   */
   public boolean isBroken() {
     return this.isBroken;
   }
 
-  /** @return bytes array represents broken data */
+  /**
+   * @return bytes array represents broken data
+   */
   public byte[] getBrokenData() {
     if (!isBroken) {
       throw SnowflakeErrors.ERROR_5011.getException();
@@ -112,7 +116,9 @@ public class SnowflakeRecordContent {
     return this.brokenData.clone();
   }
 
-  /** @return schema id, -1 if not available */
+  /**
+   * @return schema id, -1 if not available
+   */
   int getSchemaID() {
     return schemaID;
   }

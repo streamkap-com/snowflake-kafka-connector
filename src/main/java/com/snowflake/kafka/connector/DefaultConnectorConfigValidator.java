@@ -1,8 +1,7 @@
 package com.snowflake.kafka.connector;
 
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BEHAVIOR_ON_NULL_VALUES_CONFIG;
+import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.*;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BehaviorOnNullValues.VALIDATOR;
-import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.JMX_OPT;
 import static com.snowflake.kafka.connector.Utils.*;
 
 import com.google.common.collect.ImmutableMap;
@@ -21,9 +20,13 @@ public class DefaultConnectorConfigValidator implements ConnectorConfigValidator
       new KCLogger(DefaultConnectorConfigValidator.class.getName());
 
   private final StreamingConfigValidator streamingConfigValidator;
+  private final StreamingConfigValidator icebergConfigValidator;
 
-  public DefaultConnectorConfigValidator(StreamingConfigValidator streamingConfigValidator) {
+  public DefaultConnectorConfigValidator(
+      StreamingConfigValidator streamingConfigValidator,
+      StreamingConfigValidator icebergConfigValidator) {
     this.streamingConfigValidator = streamingConfigValidator;
+    this.icebergConfigValidator = icebergConfigValidator;
   }
 
   /**
@@ -121,6 +124,22 @@ public class DefaultConnectorConfigValidator implements ConnectorConfigValidator
                 "Streaming client Channel migration is only available with {}.",
                 IngestionMethodConfig.SNOWPIPE_STREAMING.toString()));
       }
+      if (config.containsKey(
+          SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG)) {
+        invalidConfigParams.put(
+            SnowflakeSinkConnectorConfig.ENABLE_CHANNEL_OFFSET_TOKEN_VERIFICATION_FUNCTION_CONFIG,
+            Utils.formatString(
+                "Streaming channel offset verification function is only available with {}.",
+                IngestionMethodConfig.SNOWPIPE_STREAMING.toString()));
+      }
+      if (config.containsKey(SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG)) {
+        invalidConfigParams.put(
+            SnowflakeSinkConnectorConfig
+                .SNOWPIPE_STREAMING_CHANNEL_NAME_INCLUDE_CONNECTOR_NAME_CONFIG,
+            Utils.formatString(
+                "Streaming channel name version is only available with {}.",
+                IngestionMethodConfig.SNOWPIPE_STREAMING.toString()));
+      }
     }
 
     if (config.containsKey(SnowflakeSinkConnectorConfig.TOPICS_TABLES_MAP)
@@ -152,7 +171,7 @@ public class DefaultConnectorConfigValidator implements ConnectorConfigValidator
     switch (config
         .getOrDefault(SnowflakeSinkConnectorConfig.AUTHENTICATOR_TYPE, Utils.SNOWFLAKE_JWT)
         .toLowerCase()) {
-        // TODO: SNOW-889748 change to enum
+      // TODO: SNOW-889748 change to enum
       case Utils.SNOWFLAKE_JWT:
         if (!config.containsKey(SnowflakeSinkConnectorConfig.SNOWFLAKE_PRIVATE_KEY)) {
           invalidConfigParams.put(
@@ -251,8 +270,20 @@ public class DefaultConnectorConfigValidator implements ConnectorConfigValidator
       }
     }
 
+    if (config.containsKey(SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP)) {
+      if (!(config.get(SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP).equalsIgnoreCase("true")
+          || config.get(SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP).equalsIgnoreCase("false"))) {
+        invalidConfigParams.put(
+            SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP,
+            Utils.formatString(
+                "Kafka config:{} should either be true or false",
+                SNOWPIPE_ENABLE_REPROCESS_FILES_CLEANUP));
+      }
+    }
+
     // Check all config values for ingestion method == IngestionMethodConfig.SNOWPIPE_STREAMING
     invalidConfigParams.putAll(streamingConfigValidator.validate(config));
+    invalidConfigParams.putAll(icebergConfigValidator.validate(config));
 
     // logs and throws exception if there are invalid params
     handleInvalidParameters(ImmutableMap.copyOf(invalidConfigParams));

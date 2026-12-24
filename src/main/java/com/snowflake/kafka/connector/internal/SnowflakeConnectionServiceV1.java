@@ -2,6 +2,7 @@ package com.snowflake.kafka.connector.internal;
 
 import static com.snowflake.kafka.connector.Utils.TABLE_COLUMN_CONTENT;
 import static com.snowflake.kafka.connector.Utils.TABLE_COLUMN_METADATA;
+import static com.snowflake.kafka.connector.streaming.iceberg.IcebergDDLTypes.ICEBERG_METADATA_OBJECT_SCHEMA;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,7 +11,7 @@ import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.internal.streaming.ChannelMigrateOffsetTokenResponseDTO;
 import com.snowflake.kafka.connector.internal.streaming.ChannelMigrationResponseCode;
 import com.snowflake.kafka.connector.internal.streaming.IngestionMethodConfig;
-import com.snowflake.kafka.connector.internal.streaming.SchematizationUtils;
+import com.snowflake.kafka.connector.internal.streaming.schemaevolution.ColumnInfos;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryServiceFactory;
 import java.io.ByteArrayInputStream;
@@ -21,8 +22,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import net.snowflake.client.jdbc.SnowflakeConnectionV1;
 import net.snowflake.client.jdbc.SnowflakeDriver;
 import net.snowflake.client.jdbc.cloud.storage.StageInfo;
@@ -39,10 +47,8 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   private final SnowflakeTelemetryService telemetry;
   private final String connectorName;
   private final String taskID;
-  private final Properties prop;
+  private final JdbcProperties jdbcProperties;
 
-  // Placeholder for all proxy related properties set in the connector configuration
-  private final Properties proxyProperties;
   private final SnowflakeURL url;
   private final SnowflakeInternalStage internalStage;
 
@@ -59,31 +65,34 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
 
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
+  public static class OffsetTokenMigrationRetryableException extends RuntimeException {
+    public OffsetTokenMigrationRetryableException(String message) {
+      super(message);
+    }
+  }
+
   SnowflakeConnectionServiceV1(
-      Properties prop,
+      JdbcProperties jdbcProperties,
       SnowflakeURL url,
       String connectorName,
       String taskID,
-      Properties proxyProperties,
       String kafkaProvider,
       IngestionMethodConfig ingestionMethodConfig) {
+    this.jdbcProperties = jdbcProperties;
     this.connectorName = connectorName;
     this.taskID = taskID;
     this.url = url;
-    this.prop = prop;
     this.stageType = null;
-    this.proxyProperties = proxyProperties;
     this.kafkaProvider = kafkaProvider;
+    Properties proxyProperties = jdbcProperties.getProxyProperties();
+    Properties combinedProperties = jdbcProperties.getProperties();
     try {
-      if (proxyProperties != null && !proxyProperties.isEmpty()) {
-        Properties combinedProperties =
-            mergeProxyAndConnectionProperties(this.prop, this.proxyProperties);
+      if (!proxyProperties.isEmpty()) {
         LOGGER.debug("Proxy properties are set, passing in JDBC while creating the connection");
-        this.conn = new SnowflakeDriver().connect(url.getJdbcUrl(), combinedProperties);
       } else {
         LOGGER.info("Establishing a JDBC connection with url:{}", url.getJdbcUrl());
-        this.conn = new SnowflakeDriver().connect(url.getJdbcUrl(), prop);
       }
+      this.conn = new SnowflakeDriver().connect(url.getJdbcUrl(), combinedProperties);
     } catch (SQLException e) {
       throw SnowflakeErrors.ERROR_1001.getException(e);
     }
@@ -99,16 +108,18 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     LOGGER.info("initialized the snowflake connection");
   }
 
-  /* Merges the two properties. */
-  private static Properties mergeProxyAndConnectionProperties(
-      Properties connectionProperties, Properties proxyProperties) {
-    assert connectionProperties != null;
-    assert proxyProperties != null;
-    Properties mergedProperties = new Properties();
-    mergedProperties.putAll(connectionProperties);
-    mergedProperties.putAll(proxyProperties);
-    return mergedProperties;
+  private String getFullyQualifiedTableName(String tableName){
+    if (tableName.contains(".")) return tableName;
+
+    String fullyQualifiedTableName =
+            jdbcProperties.getProperty(InternalUtils.JDBC_DATABASE)
+                    + "."
+                    + jdbcProperties.getProperty(InternalUtils.JDBC_SCHEMA)
+                    + "."
+                    + tableName;
+    return fullyQualifiedTableName;
   }
+
 
   @Override
   public void createSchema(final String schemaName) {
@@ -134,6 +145,8 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
     String query;
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
+
     if (overwrite) {
       query =
           "create or replace table identifier(?) (record_metadata "
@@ -145,14 +158,14 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     }
     try {
       PreparedStatement stmt = conn.prepareStatement(query);
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       stmt.execute();
       stmt.close();
     } catch (SQLException e) {
       throw SnowflakeErrors.ERROR_2007.getException(e);
     }
 
-    LOGGER.info("create table {}", tableName);
+    LOGGER.info("create table {}", fullyQualifiedTableName);
   }
 
   @Override
@@ -164,13 +177,14 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   public void createTableWithOnlyMetadataColumn(final String tableName, final boolean autoSchematization) {
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     String createTableQuery =
         "create table if not exists identifier(?) (record_metadata variant comment 'created by"
             + " automatic table creation from Snowflake Kafka Connector')";
 
     try {
       PreparedStatement stmt = conn.prepareStatement(createTableQuery);
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       stmt.execute();
       stmt.close();
     } catch (SQLException e) {
@@ -183,7 +197,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
           "alter table identifier(?) set ENABLE_SCHEMA_EVOLUTION = true";
       try {
         PreparedStatement stmt = conn.prepareStatement(enableSchemaEvolutionQuery);
-        stmt.setString(1, tableName);
+        stmt.setString(1, fullyQualifiedTableName);
         stmt.executeQuery();
       } catch (SQLException e) {
         // Skip the error given that schema evolution is still under PrPr
@@ -193,6 +207,50 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     }
 
     LOGGER.info("Created table {} with only RECORD_METADATA column", tableName);
+  }
+
+  @Override
+  public void addMetadataColumnForIcebergIfNotExists(String tableName) {
+    checkConnection();
+    InternalUtils.assertNotEmpty("tableName", tableName);
+    String query =
+        "ALTER ICEBERG TABLE identifier(?) ADD COLUMN IF NOT EXISTS RECORD_METADATA "
+            + ICEBERG_METADATA_OBJECT_SCHEMA;
+    try {
+      PreparedStatement stmt = conn.prepareStatement(query);
+      stmt.setString(1, tableName);
+      stmt.execute();
+      stmt.close();
+    } catch (SQLException e) {
+      LOGGER.error(
+          "Couldn't alter table {} add RECORD_METADATA column to align with iceberg format",
+          tableName);
+      throw SnowflakeErrors.ERROR_2019.getException(e);
+    }
+    LOGGER.info(
+        "alter table {} add RECORD_METADATA column to align with iceberg format", tableName);
+  }
+
+  @Override
+  public void initializeMetadataColumnTypeForIceberg(String tableName) {
+    checkConnection();
+    InternalUtils.assertNotEmpty("tableName", tableName);
+    String query =
+        "ALTER ICEBERG TABLE identifier(?) ALTER COLUMN RECORD_METADATA SET DATA TYPE "
+            + ICEBERG_METADATA_OBJECT_SCHEMA;
+    try {
+      PreparedStatement stmt = conn.prepareStatement(query);
+      stmt.setString(1, tableName);
+      stmt.execute();
+      stmt.close();
+    } catch (SQLException e) {
+      LOGGER.error(
+          "Couldn't alter table {} RECORD_METADATA column type to align with iceberg format",
+          tableName);
+      throw SnowflakeErrors.ERROR_2018.getException(e);
+    }
+    LOGGER.info(
+        "alter table {} RECORD_METADATA column type to align with iceberg format", tableName);
   }
 
   @Override
@@ -260,7 +318,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   public boolean schemaExist(final String schemaName) {
     checkConnection();
     InternalUtils.assertNotEmpty("schemaName", schemaName);
-    String query = "desc schema identifier(?)";
+    String query = "use schema identifier(?)";
     PreparedStatement stmt = null;
     boolean exist;
     try {
@@ -285,29 +343,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
 
   @Override
   public boolean tableExist(final String tableName) {
-    checkConnection();
-    InternalUtils.assertNotEmpty("tableName", tableName);
-    String query = "desc table identifier(?)";
-    PreparedStatement stmt = null;
-    boolean exist;
-    try {
-      stmt = conn.prepareStatement(query);
-      stmt.setString(1, tableName);
-      stmt.execute();
-      exist = true;
-    } catch (Exception e) {
-      LOGGER.debug("table {} doesn't exist", tableName);
-      exist = false;
-    } finally {
-      if (stmt != null) {
-        try {
-          stmt.close();
-        } catch (SQLException e) {
-          e.printStackTrace();
-        }
-      }
-    }
-    return exist;
+    return describeTable(tableName).isPresent();
   }
 
   @Override
@@ -365,16 +401,18 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   }
 
   @Override
+  // TODO - use describeTable()
   public boolean isTableCompatible(final String tableName) {
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     String query = "desc table identifier(?)";
     PreparedStatement stmt = null;
     ResultSet result = null;
     boolean compatible;
     try {
       stmt = conn.prepareStatement(query);
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       result = stmt.executeQuery();
       boolean hasMeta = false;
       boolean hasContent = false;
@@ -399,7 +437,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
       }
       compatible = hasMeta && hasContent && allNullable;
     } catch (SQLException e) {
-      LOGGER.debug("Table {} doesn't exist. Exception {}", tableName, e.getStackTrace());
+      LOGGER.debug("Table {} doesn't exist. Exception {}", fullyQualifiedTableName, e.getStackTrace());
       compatible = false;
     } finally {
       try {
@@ -418,14 +456,16 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
         e.printStackTrace();
       }
     }
-    LOGGER.info("Table {} compatibility is {}", tableName, compatible);
+    LOGGER.info("Table {} compatibility is {}", fullyQualifiedTableName, compatible);
     return compatible;
   }
 
   @Override
+  // TODO - use describeTable()
   public void appendMetaColIfNotExist(final String tableName) {
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     String query = "desc table identifier(?)";
     PreparedStatement stmt = null;
     ResultSet result = null;
@@ -433,7 +473,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     boolean isVariant = false;
     try {
       stmt = conn.prepareStatement(query);
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       result = stmt.executeQuery();
       while (result.next()) {
         // The result schema is row idx | column name | data type | kind | null? | ...
@@ -446,21 +486,21 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
         }
       }
     } catch (SQLException e) {
-      throw SnowflakeErrors.ERROR_2014.getException("table name: " + tableName);
+      throw SnowflakeErrors.ERROR_2014.getException("table name: " + fullyQualifiedTableName);
     }
     try {
       if (!hasMeta) {
         String metaQuery = "alter table identifier(?) add RECORD_METADATA VARIANT";
         stmt = conn.prepareStatement(metaQuery);
-        stmt.setString(1, tableName);
+        stmt.setString(1, fullyQualifiedTableName);
         stmt.executeQuery();
       } else {
         if (!isVariant) {
-          throw SnowflakeErrors.ERROR_2012.getException("table name: " + tableName);
+          throw SnowflakeErrors.ERROR_2012.getException("table name: " + fullyQualifiedTableName);
         }
       }
     } catch (SQLException e) {
-      throw SnowflakeErrors.ERROR_2013.getException("table name: " + tableName);
+      throw SnowflakeErrors.ERROR_2013.getException("table name: " + fullyQualifiedTableName);
     }
   }
 
@@ -477,16 +517,17 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     LOGGER.info("Checking schema evolution permission for table {}", tableName);
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     String query = "show grants on table identifier(?)";
     List<String> schemaEvolutionAllowedPrivilegeList =
         Arrays.asList("EVOLVE SCHEMA", "ALL", "OWNERSHIP");
     ResultSet result = null;
     // whether the role has the privilege to do schema evolution (EVOLVE SCHEMA / ALL / OWNERSHIP)
     boolean hasRolePrivilege = false;
-    String myRole = SchematizationUtils.formatName(role);
+    String myRole = FormattingUtils.formatName(role);
     try {
       PreparedStatement stmt = conn.prepareStatement(query);
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       result = stmt.executeQuery();
       while (result.next()) {
         if (!result.getString("grantee_name").equals(myRole)) {
@@ -527,8 +568,45 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
 
     boolean hasPermission = hasRolePrivilege && hasTableOptionEnabled;
     LOGGER.info(
-        String.format("Table: %s has schema evolution permission: %s", tableName, hasPermission));
+        "Table {} has enable_schema_evolution -> {}. Role {} has evolve_schema/ownership -> {}.",
+        tableName,
+        hasTableOptionEnabled,
+        role,
+        hasRolePrivilege);
     return hasPermission;
+  }
+
+  /**
+   * Alter iceberg table to modify columns datatype
+   *
+   * @param tableName the name of the table
+   * @param columnInfosMap the mapping from the columnNames to their infos
+   */
+  @Override
+  public void alterColumnsDataTypeIcebergTable(
+      String tableName, Map<String, ColumnInfos> columnInfosMap) {
+    LOGGER.debug("Modifying data types of iceberg table columns");
+    String alterSetDatatypeQuery = generateAlterSetDataTypeQuery(columnInfosMap);
+    executeStatement(tableName, alterSetDatatypeQuery);
+  }
+
+  private String generateAlterSetDataTypeQuery(Map<String, ColumnInfos> columnsToModify) {
+    StringBuilder setDataTypeQuery = new StringBuilder("alter iceberg ");
+    setDataTypeQuery.append("table identifier(?) alter column ");
+
+    String columnsPart =
+        columnsToModify.entrySet().stream()
+            .map(
+                column -> {
+                  String columnName = column.getKey();
+                  String dataType = column.getValue().getColumnType();
+                  return columnName + " set data type " + dataType;
+                })
+            .collect(Collectors.joining(", "));
+
+    setDataTypeQuery.append(columnsPart);
+
+    return setDataTypeQuery.toString();
   }
 
   /**
@@ -539,10 +617,33 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
    */
   @Override
   public void appendColumnsToTable(String tableName, Map<String, ColumnInfos> columnInfosMap) {
+    LOGGER.debug("Appending columns to snowflake table");
+    appendColumnsToTable(tableName, columnInfosMap, false);
+  }
+
+  /**
+   * Alter iceberg table to add columns according to a map from columnNames to their types
+   *
+   * @param tableName the name of the table
+   * @param columnInfosMap the mapping from the columnNames to their infos
+   */
+  @Override
+  public void appendColumnsToIcebergTable(
+      String tableName, Map<String, ColumnInfos> columnInfosMap) {
+    LOGGER.debug("Appending columns to iceberg table");
+    appendColumnsToTable(tableName, columnInfosMap, true);
+  }
+
+  private void appendColumnsToTable(
+      String tableName, Map<String, ColumnInfos> columnInfosMap, boolean isIcebergTable) {
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
-    StringBuilder appendColumnQuery =
-        new StringBuilder("alter table identifier(?) add column if not exists ");
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
+    StringBuilder appendColumnQuery = new StringBuilder("alter ");
+    if (isIcebergTable) {
+      appendColumnQuery.append("iceberg ");
+    }
+    appendColumnQuery.append("table identifier(?) add column if not exists ");
     boolean first = true;
     StringBuilder logColumn = new StringBuilder("[");
 
@@ -563,18 +664,23 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
       logColumn.append(columnName).append(" (").append(columnInfosMap.get(columnName)).append(")");
     }
 
+    executeStatement(tableName, appendColumnQuery.toString());
+
+    logColumn.insert(0, "Following columns created for table {}:\n").append("]");
+    LOGGER.info(logColumn.toString(), tableName);
+  }
+
+  private void executeStatement(String tableName, String query) {
     try {
-      LOGGER.info("Trying to run query: {}", appendColumnQuery.toString());
-      PreparedStatement stmt = conn.prepareStatement(appendColumnQuery.toString());
-      stmt.setString(1, tableName);
+      LOGGER.info("Trying to run query: {}", query);
+      String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
+      PreparedStatement stmt = conn.prepareStatement(query);
+      stmt.setString(1, fullyQualifiedTableName);
       stmt.execute();
       stmt.close();
     } catch (SQLException e) {
       throw SnowflakeErrors.ERROR_2015.getException(e);
     }
-
-    logColumn.insert(0, "Following columns created for table {}:\n").append("]");
-    LOGGER.info(logColumn.toString(), tableName);
   }
 
   /**
@@ -587,6 +693,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   public void alterNonNullableColumns(String tableName, List<String> columnNames) {
     checkConnection();
     InternalUtils.assertNotEmpty("tableName", tableName);
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     StringBuilder dropNotNullQuery = new StringBuilder("alter table identifier(?) alter ");
     boolean isFirstColumn = true;
     StringBuilder logColumn = new StringBuilder("[");
@@ -609,7 +716,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     try {
       LOGGER.info("Trying to run query: {}", dropNotNullQuery.toString());
       PreparedStatement stmt = conn.prepareStatement(dropNotNullQuery.toString());
-      stmt.setString(1, tableName);
+      stmt.setString(1, fullyQualifiedTableName);
       stmt.execute();
       stmt.close();
     } catch (SQLException e) {
@@ -619,7 +726,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     logColumn
         .insert(0, "Following columns' non-nullabilty was dropped for table {}:\n")
         .append("]");
-    LOGGER.info(logColumn.toString(), tableName);
+    LOGGER.info(logColumn.toString(), fullyQualifiedTableName);
   }
 
   @Override
@@ -724,6 +831,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   }
 
   @Override
+  // TODO - move to test-only class
   public void dropPipe(final String pipeName) {
     checkConnection();
     InternalUtils.assertNotEmpty("pipeName", pipeName);
@@ -742,6 +850,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   }
 
   @Override
+  // TODO - move to test-only class
   public boolean dropStageIfEmpty(final String stageName) {
     checkConnection();
     InternalUtils.assertNotEmpty("stageName", stageName);
@@ -789,7 +898,12 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     for (String fileName : files) {
       removeFile(stageName, fileName);
     }
-    LOGGER.info("purge {} files from stage: {}", files.size(), stageName);
+
+    LOGGER.info(
+        "purged {} files from stage: {}, files: {}",
+        files.size(),
+        stageName,
+        String.join(", ", files));
   }
 
   @Override
@@ -825,6 +939,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   }
 
   @Override
+  // TODO - move to test-only class
   public void moveToTableStage(
       final String tableName, final String stageName, final String prefix) {
     InternalUtils.assertNotEmpty("tableName", tableName);
@@ -872,6 +987,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   @Override
   @Deprecated
   // Only using it in test for performance testing
+  // TODO - move to test-only class
   public void put(final String stageName, final String fileName, final String content) {
     InternalUtils.assertNotEmpty("stageName", stageName);
     SnowflakeConnectionV1 sfconn = (SnowflakeConnectionV1) conn;
@@ -979,19 +1095,19 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
   public SnowflakeIngestionService buildIngestService(
       final String stageName, final String pipeName) {
     String account = url.getAccount();
-    String user = prop.getProperty(InternalUtils.JDBC_USER);
+    String user = jdbcProperties.getProperty(InternalUtils.JDBC_USER);
     String userAgentSuffixInHttpRequest =
         String.format(USER_AGENT_SUFFIX_FORMAT, Utils.VERSION, kafkaProvider);
     String host = url.getUrlWithoutPort();
     int port = url.getPort();
     String connectionScheme = url.getScheme();
     String fullPipeName =
-        prop.getProperty(InternalUtils.JDBC_DATABASE)
+        jdbcProperties.getProperty(InternalUtils.JDBC_DATABASE)
             + "."
-            + prop.getProperty(InternalUtils.JDBC_SCHEMA)
+            + jdbcProperties.getProperty(InternalUtils.JDBC_SCHEMA)
             + "."
             + pipeName;
-    PrivateKey privateKey = (PrivateKey) prop.get(InternalUtils.JDBC_PRIVATE_KEY);
+    PrivateKey privateKey = (PrivateKey) jdbcProperties.get(InternalUtils.JDBC_PRIVATE_KEY);
     return SnowflakeIngestionServiceFactory.builder(
             account,
             user,
@@ -1074,12 +1190,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
     InternalUtils.assertNotEmpty("tableName", tableName);
     InternalUtils.assertNotEmpty("sourceChannelName", sourceChannelName);
     InternalUtils.assertNotEmpty("destinationChannelName", destinationChannelName);
-    String fullyQualifiedTableName =
-        prop.getProperty(InternalUtils.JDBC_DATABASE)
-            + "."
-            + prop.getProperty(InternalUtils.JDBC_SCHEMA)
-            + "."
-            + tableName;
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
     String query = "select SYSTEM$SNOWPIPE_STREAMING_MIGRATE_CHANNEL_OFFSET_TOKEN((?), (?), (?));";
 
     try {
@@ -1099,7 +1210,7 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
                 "No result found in Migrating OffsetToken through System Function for tableName:%s,"
                     + " sourceChannel:%s, destinationChannel:%s",
                 fullyQualifiedTableName, sourceChannelName, destinationChannelName);
-        throw SnowflakeErrors.ERROR_5023.getException(errorMsg, this.telemetry);
+        throw new OffsetTokenMigrationRetryableException(errorMsg);
       }
 
       ChannelMigrateOffsetTokenResponseDTO channelMigrateOffsetTokenResponseDTO =
@@ -1114,10 +1225,10 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
           channelMigrateOffsetTokenResponseDTO);
       if (!ChannelMigrationResponseCode.isChannelMigrationResponseSuccessful(
           channelMigrateOffsetTokenResponseDTO)) {
-        throw SnowflakeErrors.ERROR_5023.getException(
+        String message =
             ChannelMigrationResponseCode.getMessageByCode(
-                channelMigrateOffsetTokenResponseDTO.getResponseCode()),
-            this.telemetry);
+                channelMigrateOffsetTokenResponseDTO.getResponseCode());
+        throw new OffsetTokenMigrationRetryableException(message);
       }
       return channelMigrateOffsetTokenResponseDTO;
     } catch (SQLException | JsonProcessingException e) {
@@ -1129,7 +1240,41 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
               fullyQualifiedTableName,
               e.getMessage(),
               Arrays.toString(e.getStackTrace()));
-      throw SnowflakeErrors.ERROR_5023.getException(errorMsg, this.telemetry);
+      throw new OffsetTokenMigrationRetryableException(errorMsg);
+    }
+  }
+
+  @Override
+  public Optional<List<DescribeTableRow>> describeTable(String tableName) {
+    checkConnection();
+    String fullyQualifiedTableName = getFullyQualifiedTableName(tableName);
+    String query = "desc table identifier(?)";
+    PreparedStatement stmt = null;
+    List<DescribeTableRow> rows = new ArrayList<>();
+
+    try {
+      stmt = conn.prepareStatement(query);
+      stmt.setString(1, fullyQualifiedTableName);
+      ResultSet result = stmt.executeQuery();
+
+      while (result.next()) {
+        String columnName = result.getString("name");
+        String type = result.getString("type");
+        String comment = result.getString("comment");
+        rows.add(new DescribeTableRow(columnName, type, comment));
+      }
+      return Optional.of(rows);
+    } catch (Exception e) {
+      LOGGER.debug("table {} doesn't exist", fullyQualifiedTableName);
+      return Optional.empty();
+    } finally {
+      if (stmt != null) {
+        try {
+          stmt.close();
+        } catch (SQLException e) {
+          e.printStackTrace();
+        }
+      }
     }
   }
 
@@ -1140,5 +1285,32 @@ public class SnowflakeConnectionServiceV1 implements SnowflakeConnectionService 
         OBJECT_MAPPER.readValue(
             migrateOffsetTokenResultFromSysFunc, ChannelMigrateOffsetTokenResponseDTO.class);
     return channelMigrateOffsetTokenResponseDTO;
+  }
+
+  @Override
+  public boolean isValid(int timeoutSeconds) {
+    try {
+      return this.conn != null && this.conn.isValid(timeoutSeconds);
+    } catch (SQLException e) {
+      LOGGER.warn("Error checking connection validity: {}", e.getMessage());
+      return false;
+    }
+  }
+
+  public static class FormattingUtils {
+    /**
+     * Transform the objectName to uppercase unless it is enclosed in double quotes
+     *
+     * <p>In that case, drop the quotes and leave it as it is.
+     *
+     * @param objectName name of the snowflake object, could be tableName, columnName, roleName,
+     *     etc.
+     * @return Transformed objectName
+     */
+    public static String formatName(String objectName) {
+      return (objectName.charAt(0) == '"' && objectName.charAt(objectName.length() - 1) == '"')
+          ? objectName.substring(1, objectName.length() - 1)
+          : objectName.toUpperCase();
+    }
   }
 }

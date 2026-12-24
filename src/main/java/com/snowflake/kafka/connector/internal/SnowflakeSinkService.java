@@ -97,7 +97,7 @@ public interface SnowflakeSinkService {
 
   /**
    * change data size of buffer to control the flush rate, the minimum file size is controlled by
-   * {@link com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig#BUFFER_SIZE_BYTES_MIN}
+   * {@link SnowflakeSinkConnectorConfig#BUFFER_SIZE_BYTES_MIN}
    *
    * <p>Please note: The buffer size for Streaming and snowpipe doesnt necessarily translate to same
    * file size in Snowflake.
@@ -117,7 +117,7 @@ public interface SnowflakeSinkService {
 
   /**
    * change flush rate of sink service the minimum flush time is controlled by {@link
-   * com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig#BUFFER_FLUSH_TIME_SEC_MIN}
+   * SnowflakeSinkConnectorConfig#BUFFER_FLUSH_TIME_SEC_MIN}
    *
    * @param time a non negative long number represents service flush time in seconds
    */
@@ -129,15 +129,6 @@ public interface SnowflakeSinkService {
    * @param configMap a String to String Map
    */
   void setMetadataConfig(SnowflakeMetadataConfig configMap);
-
-  /** @return current number of record limitation */
-  long getRecordNumber();
-
-  /** @return current flush time in seconds */
-  long getFlushTime();
-
-  /** @return current file size limitation */
-  long getFileSize();
 
   /* Set the behavior on what action to perform when this( @see com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig#BEHAVIOR_ON_NULL_VALUES_CONFIG ) config is set. */
   void setBehaviorOnNullValuesConfig(SnowflakeSinkConnectorConfig.BehaviorOnNullValues behavior);

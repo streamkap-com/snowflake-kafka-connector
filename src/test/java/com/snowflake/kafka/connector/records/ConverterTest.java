@@ -24,6 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
 import com.snowflake.kafka.connector.mock.MockSchemaRegistryClient;
 import io.confluent.connect.avro.AvroConverter;
@@ -39,6 +43,9 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -53,17 +60,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import net.snowflake.client.jdbc.internal.apache.commons.codec.binary.Hex;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.core.JsonProcessingException;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.kafka.connect.data.Decimal;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaAndValue;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.data.Timestamp;
 import org.apache.kafka.connect.json.JsonConverter;
 import org.apache.kafka.connect.storage.SimpleHeaderConverter;
 import org.junit.jupiter.api.Test;
@@ -345,6 +350,286 @@ public class ConverterTest {
     return result.toString().contains(exptectedDateTimeFormatStr);
   }
 
+
+  @Test
+  public void testDebeziumDate_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    int daysFromEpoch = 10001;
+    String value =
+          "{ \"schema\": { \"type\": \"int32\", \"name\": \"io.debezium.time.Date\", \"version\": 1 }, \"payload\": %d }".formatted(daysFromEpoch);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+    String dateOfEpochIso = LocalDate.ofEpochDay(daysFromEpoch).format(DateTimeFormatter.ISO_LOCAL_DATE);
+
+    assertEquals(dateOfEpochIso, result.asText());
+
+  }
+
+  @Test
+  public void testDebeziumTimestamp_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 86400000 ms = exactly 1 day from epoch
+    long epochMillis = 86_400_000L;
+    String value =
+          "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.Timestamp\", \"version\": 1 }, \"payload\": %d }".formatted(epochMillis);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("1970-01-02T00:00:00Z", result.asText());
+  }
+
+  @Test
+  public void testDebeziumMicroTimestamp_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 86400000000 µs = exactly 1 day from epoch
+    long epochMicros = 86_400_000_000L;
+    String value =
+          "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.MicroTimestamp\", \"version\": 1 }, \"payload\": %d }".formatted(epochMicros);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("1970-01-02T00:00:00Z", result.asText());
+  }
+
+  @Test
+  public void testDebeziumNanoTimestamp_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 86400000000000 ns = exactly 1 day from epoch
+    long epochNanos = 86_400_000_000_000L;
+    String value =
+          "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.NanoTimestamp\", \"version\": 1 }, \"payload\": %d }".formatted(epochNanos);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("1970-01-02T00:00:00Z", result.asText());
+  }
+
+  @Test
+  public void testDebeziumTime_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 10000 ms = 10 seconds
+    int millisOfDay = 10_000;
+    String value =
+          "{ \"schema\": { \"type\": \"int32\", \"name\": \"io.debezium.time.Time\", \"version\": 1 }, \"payload\": %d }".formatted(millisOfDay);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("00:00:10", result.asText());
+  }
+
+  @Test
+  public void testDebeziumMicroTime_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 10000000 µs = 10 seconds
+    long microsOfDay = 10_000_000L;
+    String value =
+          "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.MicroTime\", \"version\": 1 }, \"payload\": %d }".formatted(microsOfDay);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("00:00:10", result.asText());
+  }
+
+  @Test
+  public void testDebeziumNanoTime_jsonConverter() {
+    JsonConverter jsonConverter = new JsonConverter();
+    Map<String, ?> config = Map.of("schemas.enable", true);
+    jsonConverter.configure(config, false);
+
+    // 10000000000 ns = 10 seconds
+    long nanosOfDay = 10_000_000_000L;
+    String value =
+          "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.NanoTime\", \"version\": 1 }, \"payload\": %d }".formatted(nanosOfDay);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+
+    JsonNode result = RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false);
+
+    assertEquals("00:00:10", result.asText());
+  }
+
+  /**
+   * Pins the JVM default zone to a DST-observing zone so a regression to {@code
+   * ZoneId.systemDefault()} (instead of {@code ZoneOffset.UTC}) fails here even when the build
+   * runs on a UTC CI runner, where systemDefault() == UTC and the bug would otherwise go
+   * unnoticed. Asserts against two dates on opposite sides of a DST boundary so a fixed-offset
+   * bug (e.g. hardcoding a non-UTC zone) cannot coincidentally pass.
+   */
+  @Test
+  public void testDebeziumTimestamp_jsonConverter_isTimezoneIndependent() {
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+
+      JsonConverter jsonConverter = new JsonConverter();
+      jsonConverter.configure(Map.of("schemas.enable", true), false);
+
+      // ENG-2589: output now carries an explicit UTC offset (…Z) so the ingest SDK can't re-coerce
+      // it by its hardcoded default zone. 2026-01-15T12:00:00Z -- EST (UTC-5) in America/New_York
+      assertEquals("2026-01-15T12:00:00Z", convertDebeziumTimestamp(jsonConverter, 1768478400000L));
+      // 2026-07-15T12:00:00Z -- EDT (UTC-4) in America/New_York
+      assertEquals("2026-07-15T12:00:00Z", convertDebeziumTimestamp(jsonConverter, 1784116800000L));
+      // 2026-03-08T02:20:49Z -- DST-gap value. Under the buggy ZoneId.systemDefault() code this
+      // reinterprets as 2026-03-07T21:20:49 (-5h, EST); under UTC it must round-trip unchanged.
+      assertEquals("2026-03-08T02:20:49Z", convertDebeziumTimestamp(jsonConverter, 1772936449000L));
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
+  /**
+   * ENG-2589: scalar Debezium Micro/Nano timestamps must also emit an explicit UTC offset, at full
+   * precision, at a DST spring-forward gap value (2025-03-09T02:30 -- a nonexistent local time in US
+   * DST zones, where an offset-less string would be pushed +1h by the downstream ingest SDK).
+   */
+  @Test
+  public void testDebeziumMicroAndNanoTimestamp_emitUtcOffsetAtFullPrecision() {
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+
+      // 2025-03-09T02:30:00.123456789Z as nanoseconds since epoch
+      Schema nano = SchemaBuilder.int64().name("io.debezium.time.NanoTimestamp").version(1).build();
+      assertEquals(
+          "2025-03-09T02:30:00.123456789Z",
+          RecordService.convertToJson(nano, 1741487400123456789L, false).asText());
+
+      // 2025-03-09T02:30:00.123456Z as microseconds since epoch
+      Schema micro =
+          SchemaBuilder.int64().name("io.debezium.time.MicroTimestamp").version(1).build();
+      assertEquals(
+          "2025-03-09T02:30:00.123456Z",
+          RecordService.convertToJson(micro, 1741487400123456L, false).asText());
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
+  /**
+   * ENG-2783: epoch value * nanos used to overflow a long beyond ~292 years from 1970 and wrap to
+   * a wrong date (0001-01-01 became 1754-08-30). Covers MySQL's full DATETIME range, the old
+   * overflow edges and a negative fractional value, at millisecond and microsecond precision.
+   */
+  @Test
+  public void testDebeziumTimestamp_fullRange_doesNotOverflow() {
+    Schema millis = SchemaBuilder.int64().name("io.debezium.time.Timestamp").version(1).build();
+    Schema micros =
+        SchemaBuilder.int64().name("io.debezium.time.MicroTimestamp").version(1).build();
+    String[] isoValues = {
+      "0001-01-01T00:00:00Z",
+      "0970-08-25T00:00:00Z",
+      "1677-09-21T00:12:43Z",
+      "1969-12-31T23:59:59.999Z",
+      "2262-04-11T23:47:17Z",
+      "2969-05-08T00:00:00Z",
+      "9999-12-31T23:59:59.999Z"
+    };
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+      for (String iso : isoValues) {
+        Instant instant = Instant.parse(iso);
+        assertEquals(
+            iso, RecordService.convertToJson(millis, instant.toEpochMilli(), false).asText());
+        long epochMicros =
+            Math.addExact(
+                Math.multiplyExact(instant.getEpochSecond(), 1_000_000L),
+                instant.getNano() / 1_000);
+        assertEquals(iso, RecordService.convertToJson(micros, epochMicros, false).asText());
+      }
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
+  /**
+   * ENG-2783: Connect Timestamp values (e.g. after the TimestampConv SMT) must be sent as ISO UTC
+   * strings. Epoch-millis digits let the ingest SDK guess the unit from magnitude, so values near
+   * 1970 were read as seconds (1969-12-31 landed as 1967-04-07) and far values as microseconds.
+   */
+  @Test
+  public void testConnectTimestamp_emitsIsoUtcString() {
+    String[] isoValues = {
+      "0001-01-01T00:00:00Z",
+      "1969-12-31T00:00:00Z",
+      "1969-12-31T01:00:00Z",
+      "1970-01-01T00:00:00Z",
+      "2026-03-08T02:20:49Z",
+      "2026-07-01T12:00:00Z",
+      "9999-12-31T23:59:59.999Z"
+    };
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+      for (String iso : isoValues) {
+        java.util.Date date = java.util.Date.from(Instant.parse(iso));
+        assertEquals(iso, RecordService.convertToJson(Timestamp.SCHEMA, date, false).asText());
+      }
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
+  private static String convertDebeziumTimestamp(JsonConverter jsonConverter, long epochMillis) {
+    String value =
+        "{ \"schema\": { \"type\": \"int64\", \"name\": \"io.debezium.time.Timestamp\", \"version\": 1 }, \"payload\": %d }"
+            .formatted(epochMillis);
+    SchemaAndValue schemaInputValue = jsonConverter.toConnectData("test", value.getBytes());
+    return RecordService.convertToJson(schemaInputValue.schema(), schemaInputValue.value(), false)
+        .asText();
+  }
+
+  /**
+   * TimestampConv (the backend SMT) only rewrites top-level Struct fields matching its
+   * schema.name filter -- it cannot see into ARRAY element schemas, so array elements of
+   * io.debezium.time.Timestamp reach this path with their raw Debezium schema name intact. This
+   * pins a non-UTC default zone for the same reason as the scalar test above.
+   */
+  @Test
+  public void testDebeziumTimestampArray_jsonConverter_isTimezoneIndependent() {
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+
+      Schema elementSchema =
+          SchemaBuilder.int64().name("io.debezium.time.Timestamp").version(1).build();
+      Schema arraySchema = SchemaBuilder.array(elementSchema).build();
+
+      JsonNode result =
+          RecordService.convertToJson(
+              arraySchema, List.of(1768478400000L, 1784116800000L), false);
+
+      assertEquals(2, result.size());
+      assertEquals("2026-01-15T12:00:00Z", result.get(0).asText());
+      assertEquals("2026-07-15T12:00:00Z", result.get(1).asText());
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
   @Test
   public void testConnectJsonConverter_MapBigDecimalExceedsMaxPrecision()
       throws JsonProcessingException {
@@ -364,9 +649,51 @@ public class ConverterTest {
     // assertEquals(expected.toString(), result.toString());
   }
 
+  /**
+   * StreamkapSnowflakeColumnTypeMapper hardcodes every Decimal/BYTES field to a DECIMAL(38,7)
+   * column regardless of the schema's actual scale (ENG-2503). This locks in the boundary that
+   * actually causes the resulting precision loss: RecordService's only Decimal guard is total
+   * precision > 38 (MAX_SNOWFLAKE_NUMBER_PRECISION); it never checks scale, so a value with
+   * scale > 7 passes through as a full-precision JSON number and is silently rounded by
+   * Snowflake's own ingestion into the DECIMAL(38,7) column -- not by this connector.
+   */
   @Test
-  public void testConnectSimpleHeaderConverter_MapDateAndOtherTypes()
-      throws JsonProcessingException, ParseException {
+  public void testDecimal_jsonConverter_scaleAboveSevenIsNotGuarded() {
+    Schema schema = Decimal.schema(9);
+    BigDecimal value = new BigDecimal("123456.123456789"); // scale 9, precision 15
+
+    JsonNode result = RecordService.convertToJson(schema, value, false);
+
+    assertTrue(result.isNumber());
+    assertEquals(value, result.decimalValue());
+  }
+
+  /** Precision <= 38 (MAX_SNOWFLAKE_NUMBER_PRECISION): serializes as a number, unguarded. */
+  @Test
+  public void testDecimal_jsonConverter_precisionAtMaxSerializesAsNumber() {
+    Schema schema = Decimal.schema(2);
+    BigDecimal value = new BigDecimal("9".repeat(36) + ".12"); // precision 38
+
+    JsonNode result = RecordService.convertToJson(schema, value, false);
+
+    assertTrue(result.isNumber());
+    assertEquals(value, result.decimalValue());
+  }
+
+  /** Precision > 38: RecordService's only Decimal guard kicks in, falling back to text. */
+  @Test
+  public void testDecimal_jsonConverter_precisionAboveMaxFallsBackToText() {
+    Schema schema = Decimal.schema(2);
+    BigDecimal value = new BigDecimal("9".repeat(37) + ".12"); // precision 39
+
+    JsonNode result = RecordService.convertToJson(schema, value, false);
+
+    assertTrue(result.isTextual());
+    assertEquals(value.toString(), result.asText());
+  }
+
+  @Test
+  public void testConnectSimpleHeaderConverter_MapDateAndOtherTypes() throws ParseException {
     SimpleHeaderConverter headerConverter = new SimpleHeaderConverter();
     String timestamp = "1970-03-22T00:00:00.000Z";
     String rawHeader = "{\"f1\": \"" + timestamp + "\", \"f2\": true}";
@@ -377,10 +704,13 @@ public class ConverterTest {
         RecordService.convertToJson(schemaAndValue.schema(), schemaAndValue.value(), false);
 
     ObjectNode expected = mapper.createObjectNode();
-    long expectedTimestampValue =
-        new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
-            .parse("1970-03-22T00:00:00.000Z")
-            .getTime();
+    // ENG-2783: Connect Timestamp is emitted as an ISO UTC string, not epoch millis.
+    String expectedTimestampValue =
+        Instant.ofEpochMilli(
+                new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
+                    .parse("1970-03-22T00:00:00.000Z")
+                    .getTime())
+            .toString();
     expected.put("f1", expectedTimestampValue);
     expected.put("f2", true);
     assertEquals(expected.toString(), result.toString());

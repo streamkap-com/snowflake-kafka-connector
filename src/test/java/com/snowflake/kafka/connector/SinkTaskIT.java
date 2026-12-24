@@ -3,6 +3,7 @@ package com.snowflake.kafka.connector;
 import static com.snowflake.kafka.connector.SnowflakeSinkConnectorConfig.BUFFER_COUNT_RECORDS_DEFAULT;
 import static com.snowflake.kafka.connector.internal.TestUtils.TEST_CONNECTOR_NAME;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.TestUtils;
@@ -11,7 +12,6 @@ import com.snowflake.kafka.connector.records.SnowflakeRecordContent;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
-import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.record.TimestampType;
@@ -253,7 +253,7 @@ public class SinkTaskIT {
     task1.put(records);
 
     // verify task1 put logs
-    Mockito.verify(logger, Mockito.times(1)).debug(Mockito.contains("PUT"));
+    Mockito.verify(logger, Mockito.times(2)).debug(Mockito.contains("PUT"));
 
     // send broken data to task1
     String brokenJson = "{ broken json";
@@ -273,7 +273,7 @@ public class SinkTaskIT {
     task1.put(records);
 
     // verify task1 broken put logs, 4 bc in addition to last call
-    Mockito.verify(logger, Mockito.times(2)).debug(Mockito.contains("PUT"));
+    Mockito.verify(logger, Mockito.times(4)).debug(Mockito.contains("PUT"));
 
     // commit offset
     Map<TopicPartition, OffsetAndMetadata> offsetMap0 = new HashMap<>();
@@ -285,7 +285,7 @@ public class SinkTaskIT {
     offsetMap1 = task1.preCommit(offsetMap1);
 
     // verify task1 precommit logs
-    Mockito.verify(logger, Mockito.times(1)).debug(Mockito.contains("PRECOMMIT"));
+    Mockito.verify(logger, Mockito.times(1)).info(Mockito.contains("PRECOMMIT"));
 
     // close tasks
     task0.close(topicPartitions0);

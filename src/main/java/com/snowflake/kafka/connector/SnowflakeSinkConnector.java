@@ -16,6 +16,8 @@
  */
 package com.snowflake.kafka.connector;
 
+import com.snowflake.kafka.connector.config.ConnectorConfigDefinition;
+import com.snowflake.kafka.connector.config.IcebergConfigValidator;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionServiceFactory;
@@ -65,7 +67,8 @@ public class SnowflakeSinkConnector extends SinkConnector {
   private boolean setupComplete;
 
   private final ConnectorConfigValidator connectorConfigValidator =
-      new DefaultConnectorConfigValidator(new DefaultStreamingConfigValidator());
+      new DefaultConnectorConfigValidator(
+          new DefaultStreamingConfigValidator(), new IcebergConfigValidator());
 
   /** No-Arg constructor. Required by Kafka Connect framework */
   public SnowflakeSinkConnector() {
@@ -145,7 +148,9 @@ public class SnowflakeSinkConnector extends SinkConnector {
   // and
   // cleaning up pipes for partitions that are not in the new configuration.
 
-  /** @return Sink task class */
+  /**
+   * @return Sink task class
+   */
   @Override
   public Class<? extends Task> taskClass() {
     return SnowflakeSinkTask.class;
@@ -189,10 +194,12 @@ public class SnowflakeSinkConnector extends SinkConnector {
     return taskConfigs;
   }
 
-  /** @return ConfigDef with original configuration properties */
+  /**
+   * @return ConfigDef with original configuration properties
+   */
   @Override
   public ConfigDef config() {
-    return SnowflakeSinkConnectorConfig.newConfigDef();
+    return ConnectorConfigDefinition.getConfig();
   }
 
   @Override
@@ -294,18 +301,20 @@ public class SnowflakeSinkConnector extends SinkConnector {
       return result;
     }
 
-    // Disabling config validation due to ENG-789/Auto create schema feature for Append SF connector
-    /*try {
-      testConnection.schemaExists(connectorConfigs.get(Utils.SF_SCHEMA));
-    } catch (SnowflakeKafkaConnectorException e) {
-      LOGGER.error("Validate Error msg:{}, errorCode:{}", e.getMessage(), e.getCode());
-      if (e.getCode().equals("2001")) {
-        Utils.updateConfigErrorMessage(result, Utils.SF_SCHEMA, " schema does not exist");
-      } else {
-        throw e;
+    boolean createSchemaAuto = Boolean.parseBoolean(connectorConfigs.getOrDefault(Utils.CREATE_SCHEMA_AUTO,"false"));
+    if(!createSchemaAuto) {
+      try {
+        testConnection.schemaExists(connectorConfigs.get(Utils.SF_SCHEMA));
+      } catch (SnowflakeKafkaConnectorException e) {
+        LOGGER.error("Validate Error msg:{}, errorCode:{}", e.getMessage(), e.getCode());
+        if (e.getCode().equals("2001")) {
+          Utils.updateConfigErrorMessage(result, Utils.SF_SCHEMA, " schema does not exist");
+        } else {
+          throw e;
+        }
+        return result;
       }
-      return result;
-    }*/
+    }
 
     LOGGER.info("Validated config with no error");
     return result;
@@ -328,7 +337,9 @@ public class SnowflakeSinkConnector extends SinkConnector {
         .equals(Utils.SNOWFLAKE_JWT);
   }
 
-  /** @return connector version */
+  /**
+   * @return connector version
+   */
   @Override
   public String version() {
     return Utils.VERSION;
